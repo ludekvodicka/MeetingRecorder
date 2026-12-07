@@ -9,8 +9,14 @@ from audiorecorder.ui.main_window import MainWindow
 
 
 class Tray:
+    ActivationReason = main_window.QSystemTrayIcon.ActivationReason
+
     def __init__(self, icon, parent):
         self.menu = None
+        self.visible = False
+        self.deleted = False
+        self.activation_slots = []
+        self.activated = SimpleNamespace(connect=self.activation_slots.append)
 
     def setContextMenu(self, menu):
         self.menu = menu
@@ -19,11 +25,19 @@ class Tray:
         self.tooltip = text
 
     def show(self):
-        pass
+        self.visible = True
+
+    def hide(self):
+        self.visible = False
+
+    def deleteLater(self):
+        self.deleted = True
 
 
 class Window(QWidget):
+    _sync_tray_icon = MainWindow._sync_tray_icon
     _create_tray_icon = MainWindow._create_tray_icon
+    _tray_activated = MainWindow._tray_activated
     _update_tray_actions = MainWindow._update_tray_actions
     _update_lifecycle_tray = MainWindow._update_lifecycle_tray
     _start_recording = MainWindow._start_recording
@@ -37,10 +51,16 @@ class Window(QWidget):
         self._encoder_queue = []
         self._active_encoders = []
         self._lifecycle = SimpleNamespace(controller=Lifecycle({}), process=lambda: None)
+        self.config = {}
+        self._tray_icon = None
         self.opened = False
+        self.quit_requested = False
 
     def _show_from_tray(self):
         self.opened = True
+
+    def _quit_from_tray(self):
+        self.quit_requested = True
 
 
 @pytest.fixture
@@ -48,15 +68,19 @@ def window(monkeypatch):
     monkeypatch.setattr(main_window.sys, "platform", "darwin")
     monkeypatch.setattr(main_window, "QSystemTrayIcon", Tray)
     window = Window()
-    window._create_tray_icon()
+    window._sync_tray_icon()
     yield window
     window.deleteLater()
+
+
+def action(window, text):
+    return next(a for a in window._tray_icon.menu.actions() if a.text() == text)
 
 
 def test_menu_actions_use_the_recording_lifecycle_without_opening_window(window):
     menu = window._tray_icon.menu
     assert [a.text() for a in menu.actions() if not a.isSeparator()] == [
-        "Start Recording", "Stop Recording", "Open Meeting Recorder"
+        "Start Recording", "Stop Recording", "Open Meeting Recorder", "Quit Meeting Recorder"
     ]
     menu.aboutToShow.emit()
     window._tray_start.trigger()
@@ -76,8 +100,43 @@ def test_menu_actions_use_the_recording_lifecycle_without_opening_window(window)
     window._tray_stop.trigger()
     assert len([effect for effect in controller.drain() if effect.kind == "stop"]) == 1
     assert not window.opened
-    menu.actions()[-1].trigger()
+    action(window, "Open Meeting Recorder").trigger()
     assert window.opened
+    assert not window.quit_requested
+    action(window, "Quit Meeting Recorder").trigger()
+    assert window.quit_requested
+
+
+def test_windows_has_no_tray_until_minimize_to_tray_is_on(monkeypatch):
+    monkeypatch.setattr(main_window.sys, "platform", "win32")
+    monkeypatch.setattr(main_window, "QSystemTrayIcon", Tray)
+    window = Window()
+    window._sync_tray_icon()
+    assert window._tray_icon is None
+
+    window.config["minimize_to_tray"] = True
+    window._sync_tray_icon()
+    tray = window._tray_icon
+    assert tray.visible
+    assert tray.tooltip == "Meeting Recorder"
+    [slot] = tray.activation_slots
+    slot(Tray.ActivationReason.Context)
+    assert not window.opened
+    slot(Tray.ActivationReason.Trigger)
+    assert window.opened
+
+    window.config["minimize_to_tray"] = False
+    window._sync_tray_icon()
+    assert window._tray_icon is None
+    assert not tray.visible
+    assert tray.deleted
+    window.deleteLater()
+
+
+def test_macos_keeps_its_tray_without_the_setting_and_opens_only_from_the_menu(window):
+    window._sync_tray_icon()
+    assert window._tray_icon.visible
+    assert not window._tray_icon.activation_slots
 
 
 @pytest.mark.parametrize(

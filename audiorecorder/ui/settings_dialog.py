@@ -182,6 +182,12 @@ class SettingsDialog(QDialog):
             "Transcribe each recording with Soniox when it is saved (paid)")
         self._auto_transcribe.setChecked(self.config.get("auto_transcribe", False))
         general_layout.addRow("", self._auto_transcribe)
+        self._minimize_to_tray = QCheckBox("Minimize to the system tray")
+        self._minimize_to_tray.setToolTip(
+            "Off, minimizing puts the window in the taskbar. On, it hides the window and "
+            "the tray icon opens it again.")
+        self._minimize_to_tray.setChecked(self.config.get("minimize_to_tray", False))
+        general_layout.addRow("", self._minimize_to_tray)
         self._start_delay = QSpinBox()
         self._stop_delay = QSpinBox()
         self._end_grace = QSpinBox()
@@ -756,6 +762,7 @@ class SettingsDialog(QDialog):
         self.config["launch_at_login"] = launch_at_login
         self.config["auto_stop_recording"] = self._auto_stop.isChecked()
         self.config["auto_transcribe"] = self._auto_transcribe.isChecked()
+        self.config["minimize_to_tray"] = self._minimize_to_tray.isChecked()
         self.config["auto_start_delay_seconds"] = self._start_delay.value()
         self.config["auto_stop_delay_seconds"] = self._stop_delay.value()
         self.config["meeting_end_grace_seconds"] = self._end_grace.value()

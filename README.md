@@ -333,6 +333,7 @@ you see on Windows and Linux; macOS adds the options shown further down.
 | General | **Output folder** | Where recordings, transcripts and side files are saved. Default `~/MeetingRecorder`; an unchanged `~/AudioRecordings` of an older version is renamed to it at start |
 | | **Record calls automatically, without asking** (Windows) | Starts a recording as soon as a call holds the microphone. Off by default |
 | | **Stop and save the recording when the call ends** (Windows) | Saves the recording once the call has released the microphone for 30 seconds; off, the recorder asks |
+| | **Minimize to the system tray** | Minimizing hides the window into a tray icon instead of the taskbar. A click on the icon opens the window; its menu starts or stops a recording and quits. The close button still quits. Off by default |
 | Meeting detection | **Show a recording prompt when a meeting is detected** | Turns on browser, native and calendar detection. Off by default |
 | | **Browser agent** | Shows the connected browser profiles and their enabled meeting tools, or why it is not connected |
 | | **Download**, **Extension folder** | The Browser Agent download page and, once installed, the local extension folder to load in the browser. Each has a copy button |
@@ -450,9 +451,9 @@ Unless a release explicitly says it is notarized, its builds are unsigned. Check
 of your download against `SHA256SUMS.txt` in the same release before running it:
 
 ```sh
-sha256sum Meeting-Recorder-0.10.0-x64.exe                    # Linux or Git Bash
-shasum -a 256 Meeting-Recorder-0.10.0-arm64.dmg              # macOS
-certutil -hashfile Meeting-Recorder-0.10.0-x64.exe SHA256    # Windows Command Prompt
+sha256sum Meeting-Recorder-0.11.0-x64.exe                    # Linux or Git Bash
+shasum -a 256 Meeting-Recorder-0.11.0-arm64.dmg              # macOS
+certutil -hashfile Meeting-Recorder-0.11.0-x64.exe SHA256    # Windows Command Prompt
 ```
 
 - **Windows** - a single `.exe`, or the same executable in a `.zip`. SmartScreen will warn

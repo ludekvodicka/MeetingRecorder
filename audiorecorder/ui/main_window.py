@@ -341,7 +341,7 @@ class MainWindow(QMainWindow):
         self._capture_session.system_level.connect(self._output_system_level)
         self._capture_session.mic_level.connect(self._output_mic_level)
         self._capture_session.switched.connect(self._output_switched)
-        self._create_tray_icon()
+        self._sync_tray_icon()
         self._migrate_recordings()
         self._refresh_list()
         self._recover_orphaned_captures()
@@ -359,10 +359,18 @@ class MainWindow(QMainWindow):
         self._api = ApiServer(RemoteControl(self).handle)
         self._api.configure(self.config)
 
+    def _sync_tray_icon(self):
+        """macOS keeps detection reachable in the tray after the window closes; elsewhere
+        the tray exists only for the minimize-to-tray setting."""
+        wanted = sys.platform == "darwin" or self.config.get("minimize_to_tray", False)
+        if wanted and self._tray_icon is None:
+            self._create_tray_icon()
+        elif not wanted and self._tray_icon is not None:
+            self._tray_icon.hide()
+            self._tray_icon.deleteLater()
+            self._tray_icon = None
+
     def _create_tray_icon(self):
-        """Keep macOS detection reachable after the main window is closed."""
-        if sys.platform != "darwin":
-            return
         menu = QMenu(self)
         self._tray_start = menu.addAction("Start Recording", self._start_recording)
         self._tray_stop = menu.addAction("Stop Recording", self._stop_recording)
@@ -370,21 +378,54 @@ class MainWindow(QMainWindow):
         self._tray_stop.setEnabled(False)
         menu.addSeparator()
         menu.addAction("Open Meeting Recorder", self._show_from_tray)
+        menu.addAction("Quit Meeting Recorder", self._quit_from_tray)
         menu.aboutToShow.connect(self._update_tray_actions)
 
         tray = QSystemTrayIcon(QApplication.instance().windowIcon(), self)
-        tray.setToolTip("Meeting Recorder · meeting detection is active")
         tray.setContextMenu(menu)
         # macOS opens the attached native menu on click. An activation handler
         # that raises the window would also bring the app forward when using it.
+        if sys.platform == "darwin":
+            tray.setToolTip("Meeting Recorder · meeting detection is active")
+        else:
+            tray.setToolTip("Meeting Recorder")
+            tray.activated.connect(self._tray_activated)
         tray.show()
         self._tray_icon = tray
         self._update_tray_actions()
 
+    def _tray_activated(self, reason):
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._show_from_tray()
+
     def _show_from_tray(self):
-        self.showNormal()
+        # Clears only the minimized flag, so a maximized window comes back maximized.
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
         self.raise_()
         self.activateWindow()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.WindowStateChange
+            and self.isMinimized()
+            and self.config.get("minimize_to_tray", False)
+            and self._tray_icon is not None
+        ):
+            # Hiding while Qt still handles the minimize can leave a taskbar button behind.
+            QTimer.singleShot(0, self._hide_to_tray)
+
+    def _hide_to_tray(self):
+        if not self.isMinimized():
+            return
+        self.hide()
+        # A hidden window keeps its state for the next show(): every path that opens the
+        # window again (tray, second instance, local API) must get a normal window.
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
 
     def _quit_from_tray(self):
         self._quitting = True
@@ -2081,14 +2122,18 @@ class MainWindow(QMainWindow):
                 self._slides.set_tuning(SlideTuning.from_config(self.config.get("slide_tuning")))
             os.makedirs(self.config["output_dir"], exist_ok=True)
             self._refresh_list()
+            self._sync_tray_icon()
             self._sync_meeting_detection()
             self._api.configure(self.config)
             self._status_bar.showMessage("Settings saved", 3000)
 
     def closeEvent(self, event):
+        # Only macOS closes into the tray; on Windows and Linux the tray serves minimizing
+        # and the close button still quits.
         if (
             not self._quitting
             and event.spontaneous()
+            and sys.platform == "darwin"
             and self._tray_icon is not None
             and self._tray_icon.isVisible()
         ):

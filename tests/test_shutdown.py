@@ -1,3 +1,6 @@
+import pytest
+
+from audiorecorder.ui import main_window
 from audiorecorder.ui.main_window import MainWindow
 
 
@@ -51,7 +54,8 @@ class FakeTray:
         self.messages.append(message)
 
 
-def test_red_close_hides_into_the_menu_bar_without_stopping_services():
+def test_red_close_hides_into_the_menu_bar_without_stopping_services(monkeypatch):
+    monkeypatch.setattr(main_window.sys, "platform", "darwin")
     window = closing_stub()
     window._tray_icon = FakeTray()
     window.hidden = False
@@ -63,6 +67,27 @@ def test_red_close_hides_into_the_menu_bar_without_stopping_services():
     assert window.hidden
     assert event.ignored
     assert window._tray_icon is not None
+
+
+def test_close_button_on_windows_quits_even_with_the_tray_for_minimizing(monkeypatch):
+    monkeypatch.setattr(main_window.sys, "platform", "win32")
+    window = closing_stub()
+    window._tray_icon = FakeTray()
+    window._session_ending = False
+    window._is_recording = True
+    asked = []
+    monkeypatch.setattr(
+        main_window.QMessageBox, "question",
+        lambda *args: asked.append(args) or main_window.QMessageBox.StandardButton.No,
+    )
+    window.hide = lambda: pytest.fail("the close button must not hide into the tray")
+    event = FakeEvent(spontaneous=True)
+
+    MainWindow.closeEvent(window, event)
+
+    assert asked
+    assert event.ignored
+    assert not window._quitting
 
 
 def test_close_waits_for_an_active_encoder():

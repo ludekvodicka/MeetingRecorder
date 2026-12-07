@@ -231,3 +231,10 @@ def test_automatic_transcription_is_off_by_default_and_saved(dialog):
     dialog._auto_transcribe.setChecked(True)
     dialog._save_and_close()
     assert dialog.get_config()["auto_transcribe"] is True
+
+
+def test_minimize_to_tray_is_off_by_default_and_saved(dialog):
+    assert not dialog._minimize_to_tray.isChecked()
+    dialog._minimize_to_tray.setChecked(True)
+    dialog._save_and_close()
+    assert dialog.get_config()["minimize_to_tray"] is True

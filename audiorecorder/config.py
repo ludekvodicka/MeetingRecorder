@@ -72,6 +72,8 @@ DEFAULTS = {
     "automatic_recording": False,
     # Registering a login item is a persistent OS change, so it is always explicit opt-in.
     "launch_at_login": False,
+    # Minimizing hides the window into the tray instead of the taskbar or Dock.
+    "minimize_to_tray": False,
     "auto_start_delay_seconds": 5,
     "auto_stop_delay_seconds": 5,
     "auto_stop_recording": False,
