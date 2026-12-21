@@ -7,10 +7,11 @@ machine must be able to run the application. Closing the window during a recordi
 
 ## Behavior
 
-- **Sign-out during a recording.** `QApplication.commitDataRequest` (Windows
-  `WM_QUERYENDSESSION`) calls `MainWindow.end_session`. It stops the capture and waits up to
-  `SESSION_END_STOP_SECONDS` (4 s) for the capture thread, so both WAV files are closed before
-  Windows can kill the process. Encoding may not finish in time.
+- **Sign-out during a recording or room buffer.** `QApplication.commitDataRequest` (Windows
+  `WM_QUERYENDSESSION`) calls `MainWindow.end_session`. It stops the call capture and shuts
+  down the room buffer child process concurrently inside the `SESSION_END_STOP_SECONDS` (4 s)
+  window, so both WAV files and the active Ogg/Opus segment are closed before Windows can kill
+  the process. Encoding may not finish in time.
 - **Recovery at start-up.** `RecordingManager.orphaned_captures` finds `_rec_mic_<id>.wav`
   files, with their `_rec_system_<id>.wav` partner and `_rec_slides_<id>/` folder when they
   exist, in the output directory.
@@ -21,9 +22,11 @@ machine must be able to run the application. Closing the window during a recordi
   when the process died before it wrote the final WAV header.
 - **A capture that cannot be encoded** is renamed `Unrecovered_mic_<id>.wav` /
   `Unrecovered_system_<id>.wav`, so start-up does not retry it, and the user is told where it is.
-- **Close during a recording.** A close the user starts asks "Stop, save it and exit?". Quit
-  from the tray menu, a quit already in progress and a session end do not ask, because nobody
-  is there to answer during a sign-out.
+- **Close during a recording or room buffer.** A close the user starts asks before stopping an
+  active call recording, the room buffer, or Windows sign-in start (combined into one question
+  when both a recording and the buffer are active). Tray Quit asks when the room buffer or
+  sign-in start is active. A quit already in progress, `/v1/app/quit` (`quit_without_prompt`),
+  self-update restart and a session end do not ask, because nobody is there to answer.
 - **One copy per user.** A `QLockFile` in the user's temporary directory arbitrates. The local
   socket that lets a second start bring the window forward is named per user
   (`user_server_name`, a hash of the home directory), because Windows named pipes are

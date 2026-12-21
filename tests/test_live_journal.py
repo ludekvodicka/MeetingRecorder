@@ -90,7 +90,7 @@ def test_start_up_recovery_restores_title_and_live_subtitles(tmp_path):
         folders = [path for path in directory.iterdir() if path.is_dir()]
         assert len(folders) == 1, folders
         folder = folders[0]
-        assert folder.name.endswith(' - Weekly sync'), folder.name
+        assert folder.name.endswith('-Weekly-sync'), folder.name
         files = sorted(path.name for path in folder.iterdir())
         assert files == sorted(folder.name + suffix for suffix in (
             '.m4a', '.live.md', '.speakers.md', '.speakers.json')), files

@@ -37,6 +37,42 @@ def meeting_title(raw):
     return title.rstrip(". ")
 
 
+# Spaces and brackets in a title become one hyphen, so a name needs no quoting in a shell
+# or a link: "Weekly sync (draft)" -> "Weekly-sync-draft".
+_SEPARATORS = re.compile(r"[\s()\[\]{}-]+")
+# The layout before 2026-12-21: "2026-11-04 10-00-00 - Weekly sync (2)".
+_SPACED = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2}) (\d{2})-(\d{2})-(\d{2})(?: - (.+?))?(?: \((\d+)\))?$")
+
+
+def name_part(text):
+    """text with spaces and brackets turned into single hyphens, for a file or folder name."""
+    return _SEPARATORS.sub("-", text or "").strip("-")
+
+
 def folder_name(started, title=""):
-    stamp = started.strftime("%Y-%m-%d %H-%M-%S")
-    return f"{stamp} - {title}" if title else stamp
+    """The start time and the title: 20261104-100000-Weekly-sync, or 20261104-100000."""
+    stamp = started.strftime("%Y%m%d-%H%M%S")
+    part = name_part(title)
+    return f"{stamp}-{part}" if part else stamp
+
+
+def numbered(name, number):
+    """The name of the number-th recording that wanted the same name."""
+    return f"{name}-{number}"
+
+
+def current_name(name):
+    """The name a recording folder has in the current layout; unchanged when it already has it.
+
+    "2026-11-04 10-00-00 - Weekly sync (2)" -> "20261104-100000-Weekly-sync-2"; any other name
+    only loses its spaces and brackets.
+    """
+    match = _SPACED.match(name)
+    if match is None:
+        return name_part(name) or name
+    year, month, day, hour, minute, second, title, number = match.groups()
+    renamed = f"{year}{month}{day}-{hour}{minute}{second}"
+    if title:
+        renamed = f"{renamed}-{name_part(title)}"
+    return numbered(renamed, number) if number else renamed

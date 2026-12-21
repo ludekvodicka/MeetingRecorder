@@ -67,7 +67,7 @@ disk while recording, and the recovered recording gets them back.
 
 There is no database. Each recording has its own folder in the output folder, named by its
 start time and the meeting subject when the recorder saw one, for example
-`2026-11-04 10-00-00 - Weekly sync`. The folder holds the `.m4a` and everything made from it,
+`20261104-100000-Weekly-sync`. The folder holds the `.m4a` and everything made from it,
 with the same name: the transcript, the AI summary, live subtitles, the speaker transcript and
 the slide snapshots. The list shows the recordings newest first. Each row shows the name, the
 duration, the date, a status chip and icons for the files that exist: transcript, AI summary,
@@ -193,10 +193,10 @@ at the next start.
 A recording folder with slides looks like this:
 
 ```text
-2026-11-04 10-00-00 - Weekly sync with design\
-    2026-11-04 10-00-00 - Weekly sync with design.m4a
-    2026-11-04 10-00-00 - Weekly sync with design.md          (transcript)
-    2026-11-04 10-00-00 - Weekly sync with design.summary.md  (AI summary)
+20261104-100000-Weekly-sync-with-design\
+    20261104-100000-Weekly-sync-with-design.m4a
+    20261104-100000-Weekly-sync-with-design.md          (transcript)
+    20261104-100000-Weekly-sync-with-design.summary.md  (AI summary)
     0001 00-00-05.jpg    (people at the start)
     0002 00-02-10.jpg    (first slide, 2 min 10 s into the recording)
     0003 00-03-40.jpg
@@ -311,6 +311,48 @@ The window follows the operating system's colour scheme.
 
 ![Light theme](docs/screenshots/light-theme.png)
 
+### Room buffer
+
+The conversation that matters is often the one nobody planned to record. On Windows, Meeting
+Recorder can keep a rolling recording of a room microphone, for example a webcam or a desk
+microphone, so you can save the last minutes after the fact. It is off by default.
+
+Turn it on in **Settings → Room buffer** and pick the microphone. The buffer keeps the last
+2 hours by default (1 to 336 hours) as 5-minute Ogg/Opus segments in
+`%LOCALAPPDATA%\AudioRecorder\room-buffer`, outside your library folder; at 24 kbit/s 2 hours
+take about 22 MB. Older audio is deleted as new audio arrives. The tab shows the status, the
+audio kept and any gaps, for example while the computer slept. To keep the buffer running
+after a restart, turn on **Start Meeting Recorder when I sign in to Windows**: the window then
+starts hidden in the tray.
+
+![Settings, Room buffer tab](docs/screenshots/settings-room-buffer.png)
+
+While the buffer records, the status bar shows a blue **Room buffer** item with the time kept.
+Click it, or open the tray menu, to save the last 15, 30 or 60 minutes. Saving snaps the start
+to the nearest pause in the conversation, trims the silence at the end and adds a
+`<start>-Room` recording marked `BUFFER` to your library, with its room metadata sidecar
+(`<name>.room.json`). It is transcribed when
+**Transcribe each recording with Soniox when it is saved (paid)** is on.
+**Pause for 1 hour** closes the microphone until the pause expires or you press **Resume now**.
+Call recordings and dictation keep working while the buffer runs.
+
+![The Room buffer item in the status bar and a saved clip in the library](docs/screenshots/room-buffer.png)
+
+![The Room buffer menu](docs/screenshots/room-buffer-menu.png)
+
+An AI agent can do the same for any range: tell it "we just talked for half an hour about the
+release plan, take it from Meeting Recorder", and it runs `mrctl.py buffer clip --last 30m
+--transcribe --wait`, gets the transcript back and keeps the clip in your library. It can look
+for where the conversation started with `mrctl.py buffer activity`, and extend a clip that
+started too late with `--extend`. See
+[Control it from an AI agent or a script](#control-it-from-an-ai-agent-or-a-script).
+
+**Privacy and consent:** while enabled and not paused, the room buffer records continuously.
+All buffered audio stays on your computer and is never uploaded until you or an agent
+explicitly transcribe a saved clip; ranges without speech are never uploaded. Tell everyone in
+the room that a room microphone is recording. See
+[room buffer architecture](docs/architecture/room-buffer.md).
+
 ### Takes commands from an AI agent
 
 Ask Claude Code or Codex to "record this call" or "stop the recording and transcribe it". Once
@@ -334,6 +376,8 @@ you see on Windows and Linux; macOS adds the options shown further down.
 | | **Record calls automatically, without asking** (Windows) | Starts a recording as soon as a call holds the microphone. Off by default |
 | | **Stop and save the recording when the call ends** (Windows) | Saves the recording once the call has released the microphone for 30 seconds; off, the recorder asks |
 | | **Minimize to the system tray** | Minimizing hides the window into a tray icon instead of the taskbar. A click on the icon opens the window; its menu starts or stops a recording and quits. The close button still quits. Off by default |
+| | **Start Meeting Recorder when I sign in to Windows** (Windows) | Registers Meeting Recorder to start hidden in the system tray when you sign in to Windows (`--background`), keeping the tray icon active and asking before quitting |
+| Room buffer (Windows) | **Keep a rolling recording of a room microphone** | Enables continuous local Ogg/Opus recording into `%LOCALAPPDATA%\AudioRecorder\room-buffer` with configurable microphone (default: Windows default input), retention hours (1 to 336, default 2), quality (16/24/32 kbit/s) and silence snap length (1 to 30 min, default 3). Off by default |
 | Meeting detection | **Show a recording prompt when a meeting is detected** | Turns on browser, native and calendar detection. Off by default |
 | | **Browser agent** | Shows the connected browser profiles and their enabled meeting tools, or why it is not connected |
 | | **Download**, **Extension folder** | The Browser Agent download page and, once installed, the local extension folder to load in the browser. Each has a copy button |
@@ -407,6 +451,7 @@ please report what you find.
 | Live subtitles (Translate) | yes | yes on macOS 13+ | only with a monitor source |
 | Live speaker labels | yes | yes on macOS 13+ | only with a monitor source |
 | Slide snapshots (Slides) | Meet and Teams web in Chrome, Brave, Edge | no | no |
+| Room buffer | yes (local Ogg/Opus rolling buffer + agent clips) | no | no |
 | Native meeting popup | no | Teams, Zoom, Webex, Slack Huddles | no |
 | Automatic start and stop | yes, from who holds the microphone | qualified Teams and Zoom versions | no |
 | Browser meeting popup | Browser Agent (Brave/Chrome) | Browser Agent (Brave/Chrome) | not supported |
@@ -572,6 +617,9 @@ python skills/meeting-recorder/mrctl.py start --launch --wait
 python skills/meeting-recorder/mrctl.py stop --wait
 python skills/meeting-recorder/mrctl.py transcribe latest --wait
 python skills/meeting-recorder/mrctl.py recordings --limit 5
+python skills/meeting-recorder/mrctl.py buffer activity --last 2h
+python skills/meeting-recorder/mrctl.py buffer clip --last 30m --transcribe --wait
+python skills/meeting-recorder/mrctl.py buffer clip --extend <recording-id> 15m --transcribe --wait
 ```
 
 The client reads the address and token from `api.json` in the settings directory, which the app
@@ -604,6 +652,12 @@ account of our own. The local API for agents is off until you allow it, listens 
 included. A snapshot shows the whole meeting window, including the browser's tabs and address
 bar, but never another window. To find the meeting, the app reads the titles of Chrome, Brave
 and Edge windows on this computer; it reads no other window's title or contents.
+
+**Room buffer** segments stay on your computer in `%LOCALAPPDATA%\AudioRecorder\room-buffer`
+and are deleted automatically after your configured retention window (default 2 hours). Nothing
+is sent to Soniox until you or an agent explicitly transcribe a saved clip, and ranges without
+speech are never uploaded. People in the room must be informed when continuous room recording
+is enabled.
 
 The Soniox key is held by the operating system keyring: Credential Manager on Windows, Keychain
 on macOS, Secret Service on Linux. Settings live in your user configuration directory

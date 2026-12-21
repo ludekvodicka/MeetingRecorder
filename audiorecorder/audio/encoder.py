@@ -19,6 +19,31 @@ class EncodeResult:
     cleanup_errors: tuple[str, ...] = ()
 
 
+def encode_blocks_to_m4a(blocks, rate, output_m4a_path, bitrate=64000):
+    """Stage, validate and publish mono float32 blocks to M4A without deleting inputs."""
+    directory = os.path.dirname(os.path.abspath(output_m4a_path))
+    fd, staging = tempfile.mkstemp(prefix=".recording-", suffix=".m4a", dir=directory)
+    os.close(fd)
+    published = False
+    errors = []
+    try:
+        _encode_aac(blocks, int(rate), staging, int(bitrate))
+        with av.open(staging) as container:
+            if not container.streams.audio or next(container.decode(audio=0), None) is None:
+                raise NoAudioError("Encoded recording has no decodable audio")
+        publish_new(staging, output_m4a_path)
+        published = True
+    finally:
+        try:
+            os.unlink(staging)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            if published:
+                errors.append(f"{staging}: {error}")
+    return EncodeResult(tuple(errors))
+
+
 def mix_and_encode(
     system_wav_path,
     mic_wav_path,

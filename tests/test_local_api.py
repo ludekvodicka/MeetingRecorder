@@ -427,3 +427,335 @@ def test_the_client_drives_the_real_window_through_the_listener(
         assert output["status"]["capture"]["state"] == "idle"
     finally:
         listener.close()
+
+
+# --- Room buffer API & mrctl ---
+
+def _setup_win32_buffer(control, buf_dir, now, monkeypatch):
+    # Configures the window's own service and clip queue. Replacing them would leave the
+    # status item and the window's connections on the old objects while the window is
+    # destroyed, and Qt then crashes the test process at a later garbage collection.
+    svc = control.window._room_buffer
+    clips = control.window._clips
+    monkeypatch.setattr(svc, "_folder", Path(buf_dir))
+    monkeypatch.setattr(svc, "_clock", lambda: now)
+    monkeypatch.setattr(svc, "_launcher", lambda argv: None)
+    monkeypatch.setattr(svc, "_save_config", lambda _c: None)
+    monkeypatch.setattr(svc, "_platform", "win32")
+    monkeypatch.setattr(svc, "_supported", True)
+    monkeypatch.setattr(clips, "_clock", lambda: now)
+    return svc, clips
+
+
+def _write_buffer_segment(folder, start, seconds, *, amplitude=0.2):
+    import numpy as np
+
+    from audiorecorder.roombuffer.protocol import SAMPLE_RATE
+    from audiorecorder.roombuffer.segments import SegmentWriter
+
+    count = int(round(seconds * SAMPLE_RATE))
+    if amplitude > 0:
+        t = np.arange(count, dtype=np.float32) / SAMPLE_RATE
+        samples = (amplitude * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    else:
+        samples = np.zeros(count, dtype=np.float32)
+    writer = SegmentWriter(folder, bitrate=24000, clock=lambda: start)
+    writer.write(samples)
+    path = writer.close()
+    assert path is not None
+    return path
+
+
+def test_buffer_clip_queues_immediately_and_job_reports_done_with_sidecar(
+        control, tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
+    buf_dir = tmp_path / "buf"
+    _write_buffer_segment(buf_dir, now - timedelta(seconds=4), 4.0)
+    _setup_win32_buffer(control, buf_dir, now, monkeypatch)
+
+    submitted = control.call("POST", "/v1/buffer/clip", {"last": "30m"})
+    job_id = submitted["job"]["id"]
+    assert submitted["job"]["state"] in ("queued", "cutting", "done")
+
+    until(lambda: control.call("GET", "/v1/buffer/job", query={"id": job_id})["job"]["state"]
+          == "done")
+    result = control.call("GET", "/v1/buffer/job", query={"id": job_id})
+    assert result["job"]["state"] == "done"
+    assert result["recording"] is not None
+    assert result["recording"]["room_buffer"] is True
+    assert result["started_at"] is not None
+    assert result["actual"]["start"] == result["started_at"]
+    assert result["truncated_at_oldest"] is True
+    assert isinstance(result["gaps"], list)
+    assert isinstance(result["offsets"], list) and result["offsets"]
+
+
+def test_buffer_validation_errors_and_unknown_job(control, tmp_path_factory, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
+    buf_dir = tmp_path_factory.mktemp("buf")
+    _write_buffer_segment(buf_dir, now - timedelta(seconds=3), 3.0)
+    _setup_win32_buffer(control, buf_dir, now, monkeypatch)
+
+    assert refused(control.call, "POST", "/v1/buffer/clip",
+                   {"last": "30m", "from": "2026-12-21T11:30:00Z"}) == (400, "bad_range")
+    assert refused(control.call, "POST", "/v1/buffer/clip", {"last": "nope"}) == (400, "bad_range")
+    assert refused(control.call, "GET", "/v1/buffer/job", None, {"id": "missing"}) == (
+        404, "unknown_job")
+
+    # transcribe: true without API key fails 409 no_api_key before writing any folder.
+    monkeypatch.setattr(api_commands.secrets, "get_api_key", lambda: None)
+    assert refused(control.call, "POST", "/v1/buffer/clip",
+                   {"last": "10m", "transcribe": True}) == (409, "no_api_key")
+    assert list(Path(control.window.config["output_dir"]).iterdir()) == []
+
+    # transcribe: true over minute cap fails 409 too_long synchronously before writing.
+    monkeypatch.setattr(api_commands.secrets, "get_api_key", lambda: "test-key")
+    assert refused(control.call, "POST", "/v1/buffer/clip",
+                   {"last": "200m", "transcribe": True}) == (409, "too_long")
+    assert list(Path(control.window.config["output_dir"]).iterdir()) == []
+
+    # --from without --to and local HH:MM both parse cleanly.
+    local_start = (now - timedelta(seconds=3)).astimezone().strftime("%H:%M:%S")
+    submitted = control.call("POST", "/v1/buffer/clip", {"from": local_start})
+    job_id = submitted["job"]["id"]
+    until(lambda: control.call("GET", "/v1/buffer/job", query={"id": job_id})["job"]["state"]
+          == "done")
+
+
+def test_buffer_routes_refuse_on_non_windows(control, monkeypatch):
+    # The window's own service reports another platform; replacing the service would leave
+    # the status item and the clip queue on the old one while the window is destroyed.
+    monkeypatch.setattr(control.window._room_buffer, "_supported", False)
+    for method, path, body, query in (
+        ("GET", "/v1/buffer/status", {}, {}),
+        ("GET", "/v1/buffer/activity", {}, {}),
+        ("POST", "/v1/buffer/clip", {"last": "10m"}, {}),
+        ("GET", "/v1/buffer/job", {}, {"id": "abc"}),
+        ("POST", "/v1/buffer/pause", {"minutes": 30}, {}),
+        ("POST", "/v1/buffer/resume", {}, {}),
+    ):
+        assert refused(control.call, method, path, body, query) == (409, "buffer_unsupported")
+
+
+def test_buffer_pause_resume_status_and_settings_guard(control, tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
+    buf_dir = tmp_path / "buf"
+    _write_buffer_segment(buf_dir, now - timedelta(seconds=3), 3.0)
+    svc, _ = _setup_win32_buffer(control, buf_dir, now, monkeypatch)
+    svc._last_audio_at = now - timedelta(seconds=2)
+    svc._last_speech_at = now - timedelta(seconds=5)
+
+    st = control.call("GET", "/v1/buffer/status")
+    assert st["last_audio_at"] == "2026-12-21T11:59:58Z"
+    assert st["last_speech_at"] == "2026-12-21T11:59:55Z"
+
+    paused = control.call("POST", "/v1/buffer/pause", {"minutes": 60})
+    assert paused["paused_until"] == "2026-12-21T13:00:00Z"
+
+    resumed = control.call("POST", "/v1/buffer/resume")
+    assert resumed["paused_until"] is None
+
+    act = control.call("GET", "/v1/buffer/activity", query={"last": "10m"})
+    assert len(act["covered"]) == 1
+    assert len(act["speech"]) == 1
+
+    # /v1/settings cannot touch room_buffer_enabled or room_buffer_mic (D14).
+    assert refused(control.call, "POST", "/v1/settings", {"room_buffer_enabled": True})[0] == 400
+    assert refused(control.call, "POST", "/v1/settings", {"room_buffer_mic": "Mic"})[0] == 400
+
+
+def test_mrctl_buffer_clip_wait_prints_text_no_text_no_speech_and_timeout(
+        control, tmp_path, tmp_path_factory, monkeypatch, capsys):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=UTC)
+    buf_dir = tmp_path / "buf"
+    _write_buffer_segment(buf_dir, now - timedelta(seconds=3), 3.0, amplitude=0.25)
+    _, clips = _setup_win32_buffer(control, buf_dir, now, monkeypatch)
+
+    monkeypatch.setattr(api_commands.secrets, "get_api_key", lambda: "test-key")
+    monkeypatch.setattr(rts.mw.secrets, "get_api_key", lambda: "test-key")
+
+    def fake_queue_transcription(path):
+        md = Path(path).with_suffix(".md")
+        md.write_text("Hello from the room.", encoding="utf-8")
+        clips.on_transcription_completed(path, str(md))
+        return None
+
+    clips._queue_transcription = fake_queue_transcription
+
+    record = tmp_path_factory.mktemp("cfg") / "api.json"
+    listener = ApiServer(control.handle, record_path=record)
+    listener.configure({"api_enabled": True, "api_port": 0, "api_token": TOKEN})
+    monkeypatch.setenv("MEETING_RECORDER_API_FILE", str(record))
+    monkeypatch.delenv("MEETING_RECORDER_TOKEN", raising=False)
+    try:
+        # --wait with --transcribe prints transcript text.
+        code, out = run_client(
+            ["buffer", "clip", "--last", "10m", "--transcribe", "--wait", "--timeout", "10"],
+            capsys,
+        )
+        assert code == 0
+        assert out["job"]["state"] == "done"
+        assert out["text"] == "Hello from the room."
+        assert out["started_at"] is not None
+        assert isinstance(out["gaps"], list)
+
+        # --no-text omits transcript text.
+        code, out2 = run_client(
+            ["buffer", "clip", "--last", "10m", "--transcribe", "--wait", "--no-text",
+             "--timeout", "10"],
+            capsys,
+        )
+        assert code == 0
+        assert "text" not in out2
+
+        # Silent buffer range exits 0 with state == "no_speech" (V16).
+        silent_dir = tmp_path / "silent_buf"
+        _write_buffer_segment(silent_dir, now - timedelta(seconds=3), 3.0, amplitude=0.0)
+        _setup_win32_buffer(control, silent_dir, now, monkeypatch)
+        code, out_silent = run_client(
+            ["buffer", "clip", "--last", "10m", "--transcribe", "--wait", "--timeout", "10"],
+            capsys,
+        )
+        assert code == 0
+        assert out_silent["job"]["state"] == "no_speech"
+
+        # Wait timeout exits 5 and includes job_id (V16).
+        _setup_win32_buffer(control, buf_dir, now, monkeypatch)
+        # Keep transcription pending so wait times out cleanly.
+        control.window._clips._queue_transcription = lambda _p: None
+        code, out_timeout = run_client(
+            ["buffer", "clip", "--last", "10m", "--transcribe", "--wait", "--timeout", "0.05"],
+            capsys,
+        )
+        assert code == 5
+        assert out_timeout["code"] == "wait_timeout"
+        assert out_timeout["job_id"]
+    finally:
+        listener.close()
+
+
+def test_buffer_extend_and_after_api_and_cli_including_renamed_and_refusals(
+        control, tmp_path_factory, monkeypatch, capsys):
+    from datetime import UTC, datetime, timedelta
+
+    t0 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=UTC)
+    # 30 seconds total: 0..10s (earlier), 10..20s (original), 20..30s (later).
+    now = t0 + timedelta(seconds=30)
+    buf_dir = tmp_path_factory.mktemp("buf_ext")
+    _write_buffer_segment(buf_dir, t0, 30.0, amplitude=0.25)
+    _, clips = _setup_win32_buffer(control, buf_dir, now, monkeypatch)
+
+    monkeypatch.setattr(api_commands.secrets, "get_api_key", lambda: "test-key")
+    monkeypatch.setattr(rts.mw.secrets, "get_api_key", lambda: "test-key")
+
+    transcribed_paths: list[str] = []
+
+    def fake_queue_transcription(path):
+        transcribed_paths.append(path)
+        md = Path(path).with_suffix(".md")
+        md.write_text(f"Transcript of {Path(path).stem}", encoding="utf-8")
+        clips.on_transcription_completed(path, str(md))
+        return None
+
+    clips._queue_transcription = fake_queue_transcription
+
+    # 1. Non-buffer recording -> 409 not_a_buffer_clip.
+    add_recording(control.window.config["output_dir"], "Imported call")
+    assert refused(
+        control.call,
+        "POST",
+        "/v1/buffer/clip",
+        {"extend": {"recording": "Imported call", "duration": "15m"}},
+    ) == (409, "not_a_buffer_clip")
+    assert refused(
+        control.call,
+        "POST",
+        "/v1/buffer/clip",
+        {"after": "Imported call"},
+    ) == (409, "not_a_buffer_clip")
+
+    # 2. Cut original clip [10:00:10Z, 10:00:20Z].
+    orig_sub = control.call(
+        "POST",
+        "/v1/buffer/clip",
+        {"from": "2026-12-21T10:00:10Z", "to": "2026-12-21T10:00:20Z"},
+    )
+    orig_job_id = orig_sub["job"]["id"]
+    until(lambda: control.call("GET", "/v1/buffer/job", query={"id": orig_job_id})["job"]["state"]
+          == "done")
+    orig_done = control.call("GET", "/v1/buffer/job", query={"id": orig_job_id})
+    orig_id = orig_done["recording"]["id"]
+
+    # 3. Rename the original clip and use its new id as the reference for --extend and --after.
+    renamed = control.call(
+        "POST",
+        "/v1/recordings/rename",
+        {"recording": orig_id, "name": "Architecture chat"},
+    )
+    renamed_id = renamed["recording"]["id"]
+    assert renamed["recording"]["room_buffer"] is True
+
+    record = tmp_path_factory.mktemp("cfg_ext") / "api.json"
+    listener = ApiServer(control.handle, record_path=record)
+    listener.configure({"api_enabled": True, "api_port": 0, "api_token": TOKEN})
+    monkeypatch.setenv("MEETING_RECORDER_API_FILE", str(record))
+    monkeypatch.delenv("MEETING_RECORDER_TOKEN", raising=False)
+    try:
+        # 4. mrctl buffer clip --extend <renamed-id> 10s --transcribe --wait
+        code, ext_out = run_client(
+            ["buffer", "clip", "--extend", renamed_id, "10s", "--transcribe", "--wait",
+             "--timeout", "10"],
+            capsys,
+        )
+        assert code == 0
+        assert ext_out["job"]["state"] == "done"
+        assert ext_out["recording"]["name"].endswith("-Room-earlier")
+        assert ext_out["actual"]["end"] == "2026-12-21T10:00:10Z"
+        assert ext_out["linked_to"] == renamed_id
+        assert ext_out["relation"] == "earlier"
+        assert "Transcript of" in ext_out["text"]
+
+        # 5. Extend again before the oldest segment (10:00:00Z) -> 409 no_earlier_audio.
+        assert refused(
+            control.call,
+            "POST",
+            "/v1/buffer/clip",
+            {"extend": {"recording": ext_out["recording"]["id"], "duration": "5m"}},
+        ) == (409, "no_earlier_audio")
+
+        # 6. mrctl buffer clip --after <renamed-id> --transcribe --wait
+        code, after_out = run_client(
+            ["buffer", "clip", "--after", renamed_id, "--transcribe", "--wait", "--timeout", "10"],
+            capsys,
+        )
+        assert code == 0
+        assert after_out["job"]["state"] == "done"
+        assert after_out["recording"]["name"].endswith("-Room-later")
+        assert after_out["actual"]["start"] == "2026-12-21T10:00:20Z"
+        assert after_out["actual"]["end"] == "2026-12-21T10:00:30Z"
+        assert after_out["linked_to"] == renamed_id
+        assert after_out["relation"] == "later"
+
+        # 7. After on the clip reaching `now` -> 409 no_later_audio.
+        assert refused(
+            control.call,
+            "POST",
+            "/v1/buffer/clip",
+            {"after": after_out["recording"]["id"]},
+        ) == (409, "no_later_audio")
+
+        # Only the two linked clips were transcribed, never the renamed original.
+        assert len(transcribed_paths) == 2
+        assert all("Architecture chat" not in p for p in transcribed_paths)
+    finally:
+        listener.close()
+
+

@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import re
@@ -10,7 +11,7 @@ from pathlib import Path
 import av
 
 from audiorecorder.recordings.journal import journal_for_capture
-from audiorecorder.recordings.naming import folder_name
+from audiorecorder.recordings.naming import current_name, folder_name, numbered
 from audiorecorder.slides.store import INDEX as SLIDES_INDEX
 from audiorecorder.slides.store import LEGACY_INDEX, LEGACY_SUFFIX, snapshot_files
 from audiorecorder.slides.store import TEMP_PREFIX as SLIDES_PREFIX
@@ -23,7 +24,7 @@ log = logging.getLogger(__name__)
 # delete's idea left the summary behind.
 SIDECAR_SUFFIXES = (
     ".md", ".summary.md", ".live.md", ".speakers.md", ".speakers.json",
-    ".transcription.json",
+    ".transcription.json", ".room.json",
 )
 # The side files a person reads, shown as badges on the recording.
 OUTPUT_SUFFIXES = (".md", ".summary.md", ".live.md", ".speakers.md")
@@ -31,6 +32,12 @@ OUTPUT_SUFFIXES = (".md", ".summary.md", ".live.md", ".speakers.md")
 SLIDES = ".slides"
 # Names recordings had before they got folders.
 LEGACY_NAME = re.compile(r"^Recording (\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}) [0-9a-f]{8}$")
+
+
+def room_sidecar_path(recording_path):
+    """Path to the .room.json sidecar beside recording_path, safe for dotted stems."""
+    recording = Path(recording_path)
+    return recording.with_name(recording.stem + ".room.json")
 
 
 def sidecars(recording_path):
@@ -56,7 +63,7 @@ def _free_name(directory, base):
     name, number = base, 1
     while os.path.lexists(Path(directory) / name):
         number += 1
-        name = f"{base} ({number})"
+        name = numbered(base, number)
     return name
 
 
@@ -92,6 +99,8 @@ class Recording:
     # The folder that holds the recording and everything made from it; "" for a recording
     # directly in the output folder.
     folder: str = ""
+    # True when this recording was cut from the room buffer (has a .room.json sidecar).
+    room: bool = False
 
 
 class RecordingManager:
@@ -118,6 +127,7 @@ class RecordingManager:
                     if f.with_name(f.stem + suffix).exists()
                 ) + ((SLIDES,) if slides else ()),
                 folder=str(folder) if folder is not None else "",
+                room=room_sidecar_path(f).is_file(),
             ))
         return recordings
 
@@ -242,27 +252,63 @@ class RecordingManager:
             recording, Path(destination) / recording.parent.name / recording.name)
 
     def migrate(self):
-        """Move each recording saved directly in the output folder into its own folder.
+        """Bring the recordings in the output folder into the current layout.
 
-        "Recording 2026-11-04 10-00-00 1a2b3c4d" becomes "2026-11-04 10-00-00"; other names
-        stay. Returns the recordings that could not be moved, as (path, error); they stay
-        where they are, keep working, and are tried again at the next start.
+        A recording saved directly in the output folder moves into its own folder:
+        "Recording 2026-11-04 10-00-00 1a2b3c4d" becomes "20261104-100000". A folder of the
+        spaced layout is renamed: "2026-11-04 10-00-00 - Weekly sync" becomes
+        "20261104-100000-Weekly-sync". Returns the recordings that could not be moved, as
+        (path, error); they stay where they are, keep working, and are tried again at the
+        next start.
         """
         root = Path(self.output_dir)
         if not root.is_dir():
             return []
         failed = []
+        renamed = {}
         for audio in sorted(root.glob("*.m4a")):
             if audio.name.startswith("."):
                 continue
             match = LEGACY_NAME.match(audio.stem)
-            name = _free_name(root, match.group(1) if match else audio.stem)
-            try:
-                self._transfer(audio, root / name / f"{name}.m4a")
-            except Exception as error:
-                log.warning("could not move %s into its folder: %s", audio, error)
-                failed.append((str(audio), str(error)))
+            name = _free_name(root, current_name(match.group(1) if match else audio.stem))
+            self._migrate_one(audio, root / name / f"{name}.m4a", failed, renamed)
+        for folder in sorted(path for path in root.iterdir() if path.is_dir()):
+            audio = folder / f"{folder.name}.m4a"
+            name = current_name(folder.name)
+            if folder.name.startswith(".") or name == folder.name or not audio.is_file():
+                continue
+            name = _free_name(root, name)
+            self._migrate_one(audio, root / name / f"{name}.m4a", failed, renamed)
+        self._relink_room_clips(root, renamed)
         return failed
+
+    def _migrate_one(self, audio, target, failed, renamed):
+        try:
+            self._transfer(audio, target)
+        except Exception as error:
+            log.warning("could not move %s into the current layout: %s", audio, error)
+            failed.append((str(audio), str(error)))
+        else:
+            renamed[self._recording_id(audio)] = self._recording_id(target)
+
+    def _recording_id(self, path):
+        return Path(path).relative_to(self.output_dir).as_posix()
+
+    def _relink_room_clips(self, root, renamed):
+        """Point the linked_to of an earlier or later room clip at its source's new name."""
+        if not renamed:
+            return
+        for sidecar in root.glob("*/*.room.json"):
+            try:
+                data = json.loads(sidecar.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            linked = data.get("linked_to") if isinstance(data, dict) else None
+            if linked in renamed:
+                data["linked_to"] = renamed[linked]
+                with suppress(OSError):
+                    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+                    sidecar.write_text(text, encoding="utf-8")
 
     def _parts(self, recording, target):
         """(source, destination) of every file that moves with the recording."""

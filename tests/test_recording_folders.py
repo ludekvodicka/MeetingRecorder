@@ -13,7 +13,7 @@ from audiorecorder.recordings.manager import (
 from audiorecorder.recordings.naming import folder_name, meeting_title
 
 STARTED = datetime(2026, 11, 4, 10, 0, 0)
-NAME = "2026-11-04 10-00-00 - Weekly sync"
+NAME = "20261104-100000-Weekly-sync"
 
 
 def make_folder_recording(output, name=NAME, transcript=True, slides=True):
@@ -53,14 +53,15 @@ def test_a_long_title_is_cut_at_a_word_and_never_ends_with_a_dot():
 
 def test_the_folder_name_is_the_start_time_and_the_title_when_known():
     assert folder_name(STARTED, "Weekly sync") == NAME
-    assert folder_name(STARTED) == "2026-11-04 10-00-00"
+    assert folder_name(STARTED) == "20261104-100000"
+    assert folder_name(STARTED, "Weekly sync (draft)") == "20261104-100000-Weekly-sync-draft"
 
 
 def test_a_new_recording_gets_its_own_folder_and_a_free_name(tmp_path):
     first = new_recording_path(tmp_path, STARTED, "Weekly sync")
     second = new_recording_path(tmp_path, STARTED, "Weekly sync")
     assert first == str(tmp_path / NAME / f"{NAME}.m4a")
-    assert second == str(tmp_path / f"{NAME} (2)" / f"{NAME} (2).m4a")
+    assert second == str(tmp_path / f"{NAME}-2" / f"{NAME}-2.m4a")
     remove_empty_folder(second)
     assert sorted(p.name for p in tmp_path.iterdir()) == [NAME]
 
@@ -159,12 +160,12 @@ def test_migrate_moves_old_recordings_with_their_slides_into_folders(tmp_path):
 
     assert RecordingManager(str(tmp_path)).migrate() == []
 
-    new = "2026-11-03 09-15-00"
+    new = "20261103-091500"
     assert sorted(p.name for p in tmp_path.iterdir()) == [
-        ".recording-staging.m4a", "2026-11-03 09-15-00", "Imported call"]
+        ".recording-staging.m4a", "20261103-091500", "Imported-call"]
     assert sorted(p.name for p in (tmp_path / new).iterdir()) == [
         "0001 00-00-04.jpg", f"{new}.m4a", f"{new}.md", "slides.md"]
-    assert (tmp_path / "Imported call" / "Imported call.m4a").exists()
+    assert (tmp_path / "Imported-call" / "Imported-call.m4a").exists()
 
 
 def test_migrate_leaves_a_recording_in_use_where_it_is(tmp_path):
@@ -177,4 +178,77 @@ def test_migrate_leaves_a_recording_in_use_where_it_is(tmp_path):
 
     assert [path for path, _ in failed] == [str(audio)]
     assert audio.exists()
-    assert not (tmp_path / "2026-11-03 09-15-00").exists()
+    assert not (tmp_path / "20261103-091500").exists()
+
+
+def test_room_sidecar_marks_recording_and_follows_rename_and_move(tmp_path):
+    output = tmp_path / "out"
+    destination = tmp_path / "archive"
+    output.mkdir()
+    destination.mkdir()
+    clip_name = "2026-12-21 10-00-00 - Room"
+    audio = make_folder_recording(output, name=clip_name, transcript=False, slides=False)
+    sidecar = audio.with_name(f"{clip_name}.room.json")
+    sidecar.write_text('{"version": 1}\n', encoding="utf-8")
+
+    manager = RecordingManager(str(output))
+    scanned = manager.scan()
+    assert len(scanned) == 1
+    assert scanned[0].room is True
+
+    renamed = manager.rename(str(audio), "Room discussion")
+    assert (output / "Room discussion" / "Room discussion.room.json").is_file()
+
+    moved = manager.move(renamed, str(destination))
+    assert (destination / "Room discussion" / "Room discussion.room.json").is_file()
+    assert RecordingManager(str(destination)).scan()[0].room is True
+    assert moved.endswith("Room discussion.m4a")
+
+
+
+@pytest.mark.parametrize("old,new", [
+    ("2026-12-21 09-51-09 - Room", "20261221-095109-Room"),
+    ("2026-12-21 09-51-09 - Room (earlier)", "20261221-095109-Room-earlier"),
+    ("2026-11-04 10-00-00 - Weekly sync (2)", "20261104-100000-Weekly-sync-2"),
+    ("2026-11-04 13-16-17", "20261104-131617"),
+    ("Imported call", "Imported-call"),
+    ("20261104-100000-Weekly-sync", "20261104-100000-Weekly-sync"),
+])
+def test_current_name_of_a_spaced_folder(old, new):
+    from audiorecorder.recordings.naming import current_name
+
+    assert current_name(old) == new
+
+
+def test_migrate_renames_spaced_folders_with_all_their_files(tmp_path):
+    old = "2026-11-04 10-00-00 - Weekly sync"
+    make_folder_recording(tmp_path, name=old)
+    (tmp_path / old / f"{old}.live.md").write_text("# Live", encoding="utf-8")
+    (tmp_path / "notes").mkdir()
+
+    assert RecordingManager(str(tmp_path)).migrate() == []
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == [NAME, "notes"]
+    assert sorted(p.name for p in (tmp_path / NAME).iterdir()) == [
+        "0001 00-00-04.jpg", f"{NAME}.live.md", f"{NAME}.m4a", f"{NAME}.md",
+        f"{NAME}.summary.md", "slides.md"]
+    assert RecordingManager(str(tmp_path)).migrate() == []
+
+
+def test_migrate_points_linked_room_clips_at_the_renamed_source(tmp_path):
+    import json
+
+    source = "2026-12-21 10-00-00 - Room"
+    earlier = "2026-12-21 09-50-00 - Room (earlier)"
+    make_folder_recording(tmp_path, name=source, transcript=False, slides=False)
+    make_folder_recording(tmp_path, name=earlier, transcript=False, slides=False)
+    (tmp_path / earlier / f"{earlier}.room.json").write_text(json.dumps(
+        {"version": 1, "linked_to": f"{source}/{source}.m4a", "relation": "earlier"}),
+        encoding="utf-8")
+
+    assert RecordingManager(str(tmp_path)).migrate() == []
+
+    sidecar = tmp_path / "20261221-095000-Room-earlier" / "20261221-095000-Room-earlier.room.json"
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert data["linked_to"] == "20261221-100000-Room/20261221-100000-Room.m4a"
+    assert data["relation"] == "earlier"

@@ -201,3 +201,72 @@ def test_account_broker_command_keeps_a_string():
     line = "broker --caller {caller} --purpose {purpose}"
     cfg = config.validated_config({"account_broker_command": line})
     assert cfg["account_broker_command"] == line
+
+
+class TestConfigVersionAndRoomBuffer:
+    def test_unversioned_config_migrates_to_version_1_with_defaults(self, isolated_config):
+        isolated_config.parent.mkdir(parents=True)
+        isolated_config.write_text(json.dumps({"language": "cs"}), encoding="utf-8")
+        loaded = config.load_config()
+        assert loaded["config_version"] == 1
+        assert loaded["language"] == "cs"
+        assert loaded["room_buffer_enabled"] is False
+        assert loaded["room_buffer_mic"] is None
+        assert loaded["room_buffer_hours"] == 2
+        assert loaded["room_buffer_bitrate"] == 24000
+        assert loaded["room_buffer_silence_minutes"] == 3
+        assert loaded["room_buffer_max_transcribe_minutes"] == 180
+        assert loaded["room_buffer_paused_until"] == ""
+
+    def test_future_config_version_raises_and_triggers_backup_on_load(self, isolated_config):
+        with pytest.raises(config.ConfigVersionError):
+            config.validated_config({"config_version": 7})
+
+        isolated_config.parent.mkdir(parents=True)
+        raw = json.dumps({"config_version": 7, "language": "cs"})
+        isolated_config.write_text(raw, encoding="utf-8")
+        loaded = config.load_config()
+        assert loaded["config_version"] == 1
+        assert loaded["language"] == "en"
+        backups = list(isolated_config.parent.glob("config.invalid-*.json"))
+        assert len(backups) == 1
+        assert backups[0].read_text(encoding="utf-8") == raw
+
+    @pytest.mark.parametrize("bad_version", [True, False, "1", 1.0, None, -1])
+    def test_non_int_or_bool_config_version_is_rejected(self, bad_version):
+        with pytest.raises(config.ConfigVersionError):
+            config.validated_config({"config_version": bad_version})
+
+    def test_room_buffer_settings_are_range_validated(self):
+        cfg = config.validated_config({
+            "room_buffer_hours": 999,
+            "room_buffer_bitrate": 96000,
+            "room_buffer_silence_minutes": 0,
+            "room_buffer_max_transcribe_minutes": 5000,
+            "room_buffer_paused_until": "not-a-date",
+            "room_buffer_mic": "   ",
+        })
+        assert cfg["room_buffer_hours"] == 2
+        assert cfg["room_buffer_bitrate"] == 24000
+        assert cfg["room_buffer_silence_minutes"] == 3
+        assert cfg["room_buffer_max_transcribe_minutes"] == 180
+        assert cfg["room_buffer_paused_until"] == ""
+        assert cfg["room_buffer_mic"] is None
+
+    def test_valid_room_buffer_settings_are_kept(self):
+        cfg = config.validated_config({
+            "room_buffer_enabled": True,
+            "room_buffer_mic": "Desk Mic",
+            "room_buffer_hours": 48,
+            "room_buffer_bitrate": 32000,
+            "room_buffer_silence_minutes": 5,
+            "room_buffer_max_transcribe_minutes": 120,
+            "room_buffer_paused_until": "2026-12-21T15:00:00Z",
+        })
+        assert cfg["room_buffer_enabled"] is True
+        assert cfg["room_buffer_mic"] == "Desk Mic"
+        assert cfg["room_buffer_hours"] == 48
+        assert cfg["room_buffer_bitrate"] == 32000
+        assert cfg["room_buffer_silence_minutes"] == 5
+        assert cfg["room_buffer_max_transcribe_minutes"] == 120
+        assert cfg["room_buffer_paused_until"] == "2026-12-21T15:00:00Z"

@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import os
 import sys
@@ -7,6 +8,7 @@ from PyQt6.QtCore import QEvent, QObject, Qt, QTimer
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication
 
+from audiorecorder import windows_login
 from audiorecorder.config import load_config, move_legacy_output_dir, save_config
 from audiorecorder.single_instance import LEGACY_SERVER_NAME, SingleInstance, user_server_name
 from audiorecorder.ui import theme
@@ -140,8 +142,13 @@ def main():
     move_legacy_output_dir(cfg)
     os.makedirs(cfg["output_dir"], exist_ok=True)
     save_config(cfg)
+    with contextlib.suppress(OSError):
+        windows_login.refresh_if_enabled()
+    background = windows_login.BACKGROUND_FLAG in sys.argv
     updates = AppUpdates.create(app)
     window = MainWindow(cfg, notifications)
+    if background:
+        window.set_background_launch(True)
     updates.set_busy_check(window.busy_reason)
     window.statusBar().addPermanentWidget(UpdateIndicator(updates, window))
     # A ready update installs on a normal quit, but not while the OS session ends: the
@@ -160,7 +167,7 @@ def main():
     instance.another_instance_started.connect(lambda: _raise(window))
 
     def show_launch():
-        if not launch.login:
+        if not launch.login and not background:
             _raise(window)
 
     updates.start()
@@ -208,7 +215,7 @@ class QuitFilter(QObject):
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.Quit and not getattr(self.window, "_exit_ready", False):
-            self.window._quit_from_tray()
+            self.window.quit_without_prompt()
             return True
         return False
 

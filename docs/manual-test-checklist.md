@@ -98,11 +98,13 @@ and say in the release notes what was not exercised.
 - [ ] Turn on **Transcribe each recording with Soniox when it is saved**: a stopped recording
       is queued for Transcribe at once; without an API key the status bar says so and no dialog
       opens
-- [ ] Record a Teams web call: the new folder is named `<start time> - <meeting subject>` and
+- [ ] Record a Teams web call: the new folder is named `<YYYYMMDD-HHMMSS>-<meeting-subject>` and
       holds the M4A; after Transcribe and Clean up with AI it also holds the `.md` and
       `.summary.md` with the same name
 - [ ] Start with older recordings directly in the output folder: each moves into its own folder,
-      `Recording 2026-11-04 10-00-00 1a2b3c4d` becomes `2026-11-04 10-00-00`
+      `Recording 2026-11-04 10-00-00 1a2b3c4d` becomes `20261104-100000`
+- [ ] Start with an older folder `2026-11-04 10-00-00 - Weekly sync`: it and all its files
+      become `20261104-100000-Weekly-sync`
 - [ ] **⋯ → Open folder** opens the recording's folder; **Copy folder name** puts its name on
       the clipboard; **Move to folder…** moves the whole folder
 - [ ] Clear the API key from the keyring, restart, and confirm Transcribe explains what to do
@@ -126,6 +128,20 @@ and say in the release notes what was not exercised.
       both run; a second start in the same account only brings its window forward
 - [ ] Set the output directory to a FAT32 or exFAT USB stick: a recording and its transcript
       are saved there
+- [ ] **Room buffer:** enable the room buffer in **Settings > Room buffer**, pick a microphone,
+      press OK and wait 6 minutes: two UTC-named `.ogg` segments and `.levels` files appear in
+      the buffer folder while a concurrent call recording still captures both voices
+- [ ] **Room buffer clip from status bar:** click the blue `Room buffer` status-bar item,
+      choose **Save last 15 minutes**, and confirm a `<start> - Room` recording with a `BUFFER`
+      chip appears in the library with its `<name>.room.json` sidecar
+- [ ] **Room buffer via agent CLI:** run `mrctl.py buffer activity --last 1h`, then
+      `mrctl.py buffer clip --last 10m --transcribe --wait`, then
+      `mrctl.py buffer clip --extend <recording-id> 10m --transcribe --wait` and confirm both
+      linked recordings and transcripts return cleanly
+- [ ] **Room buffer tray, close prompt and sign-in start:** with the buffer on and
+      minimize-to-tray off, confirm the tray icon is present with buffer actions, closing the
+      window asks before stopping the buffer, and enabling **Start Meeting Recorder when I sign
+      in to Windows** launches hidden in the tray after signing out and back in
 
 ### macOS
 

@@ -350,14 +350,19 @@ class CountdownRing(QWidget):
 
 
 def fade(owner, apply, duration=1200):
-    """Call apply with a strength from 1 down to 0, easing out, then with None."""
+    """Call apply with a strength from 1 down to 0, easing out, then without one.
+
+    apply must be a bound method of owner with a default for strength. A closure or lambda
+    would hold owner in a cycle with the animation; the garbage collector then clears the
+    function while Qt still ticks the animation, and the next tick crashes the process.
+    """
     animation = QVariantAnimation(owner)
     animation.setDuration(duration)
     animation.setStartValue(1.0)
     animation.setEndValue(0.0)
     animation.setEasingCurve(QEasingCurve.Type.OutCubic)
     animation.valueChanged.connect(apply)
-    animation.finished.connect(lambda: apply(None))
+    animation.finished.connect(apply)
     animation.start(QVariantAnimation.DeletionPolicy.DeleteWhenStopped)
     return animation
 

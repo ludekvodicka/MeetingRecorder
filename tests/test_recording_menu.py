@@ -72,3 +72,12 @@ def test_copy_folder_name_puts_only_the_name_on_the_clipboard(window):
     w = window(rts_translate=False)
     w._copy_folder_name("Q:/out/2026-11-04 10-00-00 - Weekly sync")
     assert QGuiApplication.clipboard().text() == "2026-11-04 10-00-00 - Weekly sync"
+
+
+def test_a_highlight_fades_out_and_clears_its_colour(app):
+    widget = row()
+    widget.highlight()
+    widget._fade.setCurrentTime(600)
+    assert "background-color" in widget.styleSheet()
+    widget._fade.setCurrentTime(1200)
+    assert widget.styleSheet() == ""

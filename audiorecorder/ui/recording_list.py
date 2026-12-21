@@ -75,6 +75,8 @@ class RecordingItemWidget(QFrame):
         self._busy = False
         self._kind = None
         self._failure = None
+        self._fade = None
+        self._highlight_base = None
         self._build_ui()
         theme.notifier.changed.connect(self._render)
         self._render()
@@ -107,6 +109,12 @@ class RecordingItemWidget(QFrame):
         meta.setSpacing(8)
         self._status_chip = Chip()
         meta.addWidget(self._status_chip)
+        if self.recording.room:
+            self._buffer_chip = Chip("accent", None, "BUFFER")
+            self._buffer_chip.setToolTip("Saved from the room buffer")
+            meta.addWidget(self._buffer_chip)
+        else:
+            self._buffer_chip = None
         self._details = QLabel()
         self._details.setObjectName("details")
         self._details.linkActivated.connect(
@@ -312,19 +320,18 @@ class RecordingItemWidget(QFrame):
         player.show()
 
     def highlight(self):
-        base = QColor(theme.color("accent.soft"))
+        self._highlight_base = QColor(theme.color("accent.soft"))
+        self._fade = fade(self, self._paint_highlight)
 
-        def paint(strength):
-            if strength is None or self._is_playing:
-                self.setStyleSheet("")
-                return
-            color = QColor(base)
-            color.setAlphaF(base.alphaF() * strength * 1.6)
-            self.setStyleSheet(
-                f"QFrame#row {{ background-color: rgba({color.red()},{color.green()},"
-                f"{color.blue()},{color.alpha()}); }}")
-
-        self._fade = fade(self, paint)
+    def _paint_highlight(self, strength=None):
+        if strength is None or self._is_playing:
+            self.setStyleSheet("")
+            return
+        color = QColor(self._highlight_base)
+        color.setAlphaF(self._highlight_base.alphaF() * strength * 1.6)
+        self.setStyleSheet(
+            f"QFrame#row {{ background-color: rgba({color.red()},{color.green()},"
+            f"{color.blue()},{color.alpha()}); }}")
 
 
 class RecordingListWidget(QWidget):

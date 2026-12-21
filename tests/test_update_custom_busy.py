@@ -11,6 +11,7 @@ def window():
         _encoder_queue=[], _busy_paths=set(), _dictation_active=False,
         _lifecycle=SimpleNamespace(controller=SimpleNamespace(state='idle')),
         _processing=SimpleNamespace(is_running=lambda: False),
+        _clips=SimpleNamespace(is_running=lambda: False),
     )
 
 
@@ -20,7 +21,7 @@ def test_idle_custom_window_allows_update_actions():
 
 @pytest.mark.parametrize('blocker', [
     'closing', 'recording', 'starting', 'pending-encoder', 'saving', 'queued-job',
-    'finishing-thread',
+    'finishing-thread', 'clip-job',
 ])
 def test_update_busy_guard_covers_custom_work(blocker):
     stub = window()
@@ -38,6 +39,8 @@ def test_update_busy_guard_covers_custom_work(blocker):
         stub._busy_paths = {'queued.m4a'}
     elif blocker == 'finishing-thread':
         stub._processing.is_running = lambda: True
+    elif blocker == 'clip-job':
+        stub._clips.is_running = lambda: True
     else:
         raise ValueError(blocker)
     assert MainWindow.busy_reason(stub)

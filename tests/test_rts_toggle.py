@@ -203,6 +203,10 @@ def window(app, tmp_path, monkeypatch):
         w._overlay.close()
         w._quitting = True
         w.close()
+        # A close refused while a clip job still runs leaves the clip worker thread and the
+        # buffer service alive; their objects must not outlive the deleted window.
+        w._clips.shutdown()
+        w._room_buffer.shutdown()
         app.removeEventFilter(w._hotkey_filter)
         w._lifecycle.timer.stop()
         w.deleteLater()

@@ -2,12 +2,13 @@ import logging
 import os
 import shutil
 import sys
+import threading
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from PyQt6.QtCore import QEvent, QObject, QRectF, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QBrush, QDesktopServices, QGuiApplication, QPainter
+from PyQt6.QtGui import QAction, QBrush, QDesktopServices, QGuiApplication, QPainter
 from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -27,7 +28,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from audiorecorder import secrets
+from audiorecorder import secrets, windows_login
 from audiorecorder.api.commands import RemoteControl
 from audiorecorder.api.server import ApiServer
 from audiorecorder.audio.encoder import mix_and_encode
@@ -56,7 +57,11 @@ from audiorecorder.recordings.manager import (
     new_recording_path,
     remove_empty_folder,
 )
-from audiorecorder.recordings.naming import meeting_title
+from audiorecorder.recordings.naming import meeting_title, name_part
+from audiorecorder.roombuffer.clips import ClipQueue
+from audiorecorder.roombuffer.protocol import utc_now
+from audiorecorder.roombuffer.service import RoomBufferService
+from audiorecorder.roombuffer.storage import buffer_dir
 from audiorecorder.slides.capture import SlideCapture
 from audiorecorder.slides.selector import SlideTuning
 from audiorecorder.slides.store import SlideFolder, finalize_folder
@@ -78,6 +83,13 @@ from audiorecorder.ui.lifecycle_adapter import LifecycleAdapter
 from audiorecorder.ui.overlay import OverlayWidget
 from audiorecorder.ui.processing import ProcessingQueue
 from audiorecorder.ui.recording_list import RecordingListWidget
+from audiorecorder.ui.room_buffer_status import (
+    SAVE_PRESETS_MINUTES,
+    RoomBufferStatusItem,
+    can_resume,
+    tray_status_label,
+    tray_tooltip_fragment,
+)
 from audiorecorder.ui.settings_dialog import SettingsDialog
 from audiorecorder.ui.speaker_mapping import SpeakerMappingDialog
 from audiorecorder.ui.state_card import StateCard
@@ -91,11 +103,187 @@ AUTO_START_SECONDS = 5
 AUTO_START_SOURCES = frozenset()  # Native heuristics await per-source qualification.
 # Windows shows its "apps are preventing shutdown" screen after about five seconds.
 SESSION_END_STOP_SECONDS = 4
+TRAY_RETRY_INTERVAL_MS = 1000
+TRAY_RETRY_MAX_ATTEMPTS = 30
 # What the call watch saw change, so a call that was not recorded can be explained later.
 CALL_LOG_PATH = CONFIG_DIR / "call-detection.log"
 
 # Speaker colours repeat after the third remote voice.
 REMOTE_COLOURS = ("speaker.r1", "speaker.r2", "speaker.r3")
+
+
+def _tray_wanted(window):
+    """macOS keeps detection in the tray; elsewhere tray follows minimize, buffer or sign-in."""
+    cfg = getattr(window, "config", {})
+    return (
+        sys.platform == "darwin"
+        or bool(cfg.get("minimize_to_tray", False))
+        or (
+            sys.platform == "win32"
+            and (bool(cfg.get("room_buffer_enabled", False)) or windows_login.is_enabled())
+        )
+    )
+
+
+def _buffer_keeps_running(window):
+    cfg = getattr(window, "config", {})
+    return sys.platform == "win32" and (
+        bool(cfg.get("room_buffer_enabled", False)) or windows_login.is_enabled()
+    )
+
+
+def _confirm_quit(window, parent):
+    """Ask once when a call recording or the room buffer would be stopped; True to quit."""
+    recording = bool(getattr(window, "_is_recording", False))
+    keep_running = _buffer_keeps_running(window)
+    if recording and keep_running:
+        title = "Recording in Progress"
+        text = (
+            "A recording is in progress and the room buffer will stop until the next start. "
+            "Stop, save the recording and quit?"
+        )
+    elif recording:
+        title = "Recording in Progress"
+        text = "A recording is in progress. Stop, save it and exit?"
+    elif keep_running:
+        title = "Quit and stop the room buffer?"
+        text = "The room buffer stops until the next start. Quit?"
+    else:
+        return True
+    reply = QMessageBox.question(
+        parent,
+        title,
+        text,
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+    )
+    return reply == QMessageBox.StandardButton.Yes
+
+
+def _is_tray_available():
+    app = QApplication.instance()
+    if app is not None and app.platformName() == "offscreen":
+        return True
+    return QSystemTrayIcon.isSystemTrayAvailable()
+
+
+def _stop_tray_retry(window):
+    timer = getattr(window, "_tray_retry_timer", None)
+    if timer is not None:
+        timer.stop()
+
+
+def _start_tray_retry(window):
+    timer = getattr(window, "_tray_retry_timer", None)
+    if timer is None:
+        timer = QTimer(window)
+        timer.setInterval(TRAY_RETRY_INTERVAL_MS)
+        timer.timeout.connect(lambda: _on_tray_retry_tick(window))
+        window._tray_retry_timer = timer
+        window._tray_retry_attempts = 0
+    if not timer.isActive():
+        window._tray_retry_attempts = 0
+        timer.start()
+
+
+def _on_tray_retry_tick(window):
+    if getattr(window, "_quitting", False) or not _tray_wanted(window):
+        _stop_tray_retry(window)
+        return
+    if _is_tray_available():
+        _stop_tray_retry(window)
+        window._sync_tray_icon()
+        return
+    window._tray_retry_attempts = getattr(window, "_tray_retry_attempts", 0) + 1
+    if window._tray_retry_attempts >= TRAY_RETRY_MAX_ATTEMPTS:
+        _stop_tray_retry(window)
+        if getattr(window, "_background_launch", False):
+            window._show_from_tray()
+
+
+def _apply_tray_tooltip(window):
+    tray = getattr(window, "_tray_icon", None)
+    if tray is None:
+        return
+    buf = getattr(window, "_room_buffer", None)
+    cfg = getattr(window, "config", {})
+    buf_fragment = (
+        tray_tooltip_fragment(buf.status())
+        if buf is not None and sys.platform == "win32" and cfg.get("room_buffer_enabled", False)
+        else None
+    )
+    lifecycle_text = getattr(window, "_lifecycle_tray_text", None)
+    if lifecycle_text is None:
+        if sys.platform == "darwin":
+            tooltip = "Meeting Recorder · meeting detection is active"
+        elif buf_fragment:
+            tooltip = f"Meeting Recorder · {buf_fragment}"
+        else:
+            tooltip = "Meeting Recorder"
+    elif buf_fragment:
+        if lifecycle_text == "Idle":
+            tooltip = f"Meeting Recorder · {buf_fragment}"
+        else:
+            tooltip = f"Meeting Recorder · {lifecycle_text} · {buf_fragment}"
+    else:
+        tooltip = f"Meeting Recorder · {lifecycle_text}"
+    tray.setToolTip(tooltip)
+
+
+def _sync_tray_buffer_actions(window):
+    tray = getattr(window, "_tray_icon", None)
+    menu = getattr(window, "_tray_menu", None)
+    tail_sep = getattr(window, "_tray_tail_sep", None)
+    if tray is None or menu is None or tail_sep is None:
+        return
+    for act in getattr(window, "_tray_buffer_actions", ()):
+        menu.removeAction(act)
+    window._tray_buffer_actions = []
+    buf = getattr(window, "_room_buffer", None)
+    cfg = getattr(window, "config", {})
+    if sys.platform != "win32" or not cfg.get("room_buffer_enabled", False) or buf is None:
+        return
+
+    status = buf.status()
+    added = [menu.insertSeparator(tail_sep)]
+    header = QAction(tray_status_label(status), menu)
+    header.setEnabled(False)
+    menu.insertAction(tail_sep, header)
+    added.append(header)
+
+    buffer_item = getattr(window, "_buffer_item", None)
+
+    def _save(minutes):
+        if buffer_item is not None:
+            buffer_item.save_last(minutes, notify_tray=True)
+
+    def _pause():
+        if buffer_item is not None:
+            buffer_item.pause_one_hour()
+        else:
+            now = buf._clock() if hasattr(buf, "_clock") else utc_now()
+            buf.pause(now + timedelta(hours=1))
+
+    def _resume():
+        if buffer_item is not None:
+            buffer_item.resume_now()
+        else:
+            buf.resume()
+
+    for minutes in SAVE_PRESETS_MINUTES:
+        act = QAction(f"Save last {minutes} minutes", menu)
+        act.triggered.connect(lambda _checked=False, m=minutes: _save(m))
+        menu.insertAction(tail_sep, act)
+        added.append(act)
+
+    if can_resume(status):
+        toggle = QAction("Resume now", menu)
+        toggle.triggered.connect(_resume)
+    else:
+        toggle = QAction("Pause for 1 hour", menu)
+        toggle.triggered.connect(_pause)
+    menu.insertAction(tail_sep, toggle)
+    added.append(toggle)
+    window._tray_buffer_actions = added
 
 
 def _meeting_prompt_parent(window, platform_name=None):
@@ -302,7 +490,14 @@ class MainWindow(QMainWindow):
         self._quitting = False
         self._exit_ready = False
         self._session_ending = False
+        self._background_launch = False
         self._tray_icon = None
+        self._tray_menu = None
+        self._tray_tail_sep = None
+        self._tray_buffer_actions = []
+        self._tray_retry_timer = None
+        self._tray_retry_attempts = 0
+        self._lifecycle_tray_text = None
         self._last_capture_error = None
         self._recording_line = None
         self._live_shown = None
@@ -341,6 +536,28 @@ class MainWindow(QMainWindow):
         self._capture_session.system_level.connect(self._output_system_level)
         self._capture_session.mic_level.connect(self._output_mic_level)
         self._capture_session.switched.connect(self._output_switched)
+        self._room_buffer = RoomBufferService(
+            self.config, buffer_dir(), save_config_cb=save_config, parent=self
+        )
+        self._clips = ClipQueue(
+            self._room_buffer,
+            lambda: self.config,
+            queue_transcription=self.queue_transcription,
+            on_saved=self._on_clip_saved,
+            parent=self,
+        )
+        self._clips.drained.connect(self._finish_pending_quit)
+        self._buffer_item = RoomBufferStatusItem(
+            self._room_buffer,
+            self._clips,
+            lambda: self._open_settings(tab="Room buffer"),
+            config_getter=lambda: self.config,
+            on_message=self._status_bar.showMessage,
+            on_tray_notify=self._notify_tray_if_hidden,
+            parent=self,
+        )
+        self._status_bar.insertPermanentWidget(0, self._buffer_item)
+        self._room_buffer.state_changed.connect(self._on_room_buffer_state_changed)
         self._sync_tray_icon()
         self._migrate_recordings()
         self._refresh_list()
@@ -359,24 +576,49 @@ class MainWindow(QMainWindow):
         self._api = ApiServer(RemoteControl(self).handle)
         self._api.configure(self.config)
 
+    def set_background_launch(self, background):
+        self._background_launch = bool(background)
+
+    def _on_room_buffer_state_changed(self, _status):
+        if self._tray_icon is not None:
+            _sync_tray_buffer_actions(self)
+            _apply_tray_tooltip(self)
+
     def _sync_tray_icon(self):
-        """macOS keeps detection reachable in the tray after the window closes; elsewhere
-        the tray exists only for the minimize-to-tray setting."""
-        wanted = sys.platform == "darwin" or self.config.get("minimize_to_tray", False)
+        """Keep the tray icon whenever macOS, minimize-to-tray, room buffer or sign-in start
+        needs it; retry on Windows if the tray is not ready yet at sign-in (V11)."""
+        wanted = _tray_wanted(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.setQuitOnLastWindowClosed(not wanted)
         if wanted and self._tray_icon is None:
+            if sys.platform == "win32" and not _is_tray_available():
+                _start_tray_retry(self)
+                return
+            _stop_tray_retry(self)
             self._create_tray_icon()
-        elif not wanted and self._tray_icon is not None:
-            self._tray_icon.hide()
-            self._tray_icon.deleteLater()
-            self._tray_icon = None
+        elif not wanted:
+            _stop_tray_retry(self)
+            if self._tray_icon is not None:
+                self._tray_icon.hide()
+                self._tray_icon.deleteLater()
+                self._tray_icon = None
+                self._tray_menu = None
+                self._tray_tail_sep = None
+                self._tray_buffer_actions = []
+        elif self._tray_icon is not None:
+            _sync_tray_buffer_actions(self)
+            _apply_tray_tooltip(self)
 
     def _create_tray_icon(self):
         menu = QMenu(self)
+        self._tray_menu = menu
+        self._tray_buffer_actions = []
         self._tray_start = menu.addAction("Start Recording", self._start_recording)
         self._tray_stop = menu.addAction("Stop Recording", self._stop_recording)
         self._tray_start.setEnabled(False)
         self._tray_stop.setEnabled(False)
-        menu.addSeparator()
+        self._tray_tail_sep = menu.addSeparator()
         menu.addAction("Open Meeting Recorder", self._show_from_tray)
         menu.addAction("Quit Meeting Recorder", self._quit_from_tray)
         menu.aboutToShow.connect(self._update_tray_actions)
@@ -385,13 +627,12 @@ class MainWindow(QMainWindow):
         tray.setContextMenu(menu)
         # macOS opens the attached native menu on click. An activation handler
         # that raises the window would also bring the app forward when using it.
-        if sys.platform == "darwin":
-            tray.setToolTip("Meeting Recorder · meeting detection is active")
-        else:
-            tray.setToolTip("Meeting Recorder")
+        if sys.platform != "darwin":
             tray.activated.connect(self._tray_activated)
         tray.show()
         self._tray_icon = tray
+        _sync_tray_buffer_actions(self)
+        _apply_tray_tooltip(self)
         self._update_tray_actions()
 
     def _tray_activated(self, reason):
@@ -427,7 +668,15 @@ class MainWindow(QMainWindow):
         # window again (tray, second instance, local API) must get a normal window.
         self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
 
+    def quit_without_prompt(self):
+        """Quit immediately without confirmation dialogs (local API, self-update, app quit)."""
+        self._quitting = True
+        self.close()
+
     def _quit_from_tray(self):
+        parent = self if self.isVisible() else None
+        if not getattr(self, "_session_ending", False) and not _confirm_quit(self, parent):
+            return
         self._quitting = True
         self.close()
 
@@ -484,9 +733,10 @@ class MainWindow(QMainWindow):
         self._lifecycle.poll()
 
     def _update_lifecycle_tray(self, text):
+        self._lifecycle_tray_text = text
         if self._tray_icon is None:
             return
-        self._tray_icon.setToolTip(f"Meeting Recorder · {text}")
+        _apply_tray_tooltip(self)
         self._update_tray_actions()
 
     def _update_tray_actions(self):
@@ -494,6 +744,7 @@ class MainWindow(QMainWindow):
         controller.blocked = self._recording_start_blocked()
         self._tray_start.setEnabled(controller.can_start)
         self._tray_stop.setEnabled(controller.can_stop and not controller.closing)
+        _sync_tray_buffer_actions(self)
 
     def _recording_start_blocked(self):
         return (
@@ -523,6 +774,9 @@ class MainWindow(QMainWindow):
             return "a recording is still being saved."
         if self._busy_paths or self._processing.is_running():
             return "a transcription or cleanup is queued or running."
+        clips = getattr(self, "_clips", None)
+        if clips is not None and clips.is_running():
+            return "a room buffer clip is queued or being saved."
         # Dictation stays on all day for some users; it holds no unsaved work, so it never blocks.
         return None
 
@@ -1129,9 +1383,19 @@ class MainWindow(QMainWindow):
         stay in the output directory and the next start encodes them.
         """
         self._session_ending = True
+        buffer_stop = None
+        if hasattr(self, "_room_buffer") and self._room_buffer is not None:
+            buffer_stop = threading.Thread(
+                target=self._room_buffer.shutdown,
+                kwargs={"timeout": 2.0},
+                daemon=True,
+            )
+            buffer_stop.start()
         if self._is_recording:
             self._stop_recording()
         self._capture_session.wait_idle(SESSION_END_STOP_SECONDS)
+        if buffer_stop is not None:
+            buffer_stop.join(timeout=2.0)
 
     def _start_next_encoder(self):
         if not self._active_encoders and self._encoder_queue:
@@ -1143,10 +1407,12 @@ class MainWindow(QMainWindow):
         return self._processing.is_running()
 
     def _finish_pending_quit(self):
+        clips = getattr(self, "_clips", None)
         if (
             self._quitting
             and not self._active_encoders
             and not self._encoder_queue
+            and not (clips is not None and clips.is_running())
             and (self._lifecycle.controller.state == "idle")
         ):
             QTimer.singleShot(0, self.close)
@@ -1544,11 +1810,24 @@ class MainWindow(QMainWindow):
             path, message, busy=True, kind=self._busy_kinds.get(path))
         self._status_bar.showMessage(f"{os.path.basename(path)}: {message}")
 
+    def submit_clip(self, request):
+        """Enqueue a room buffer clip job without opening dialogs."""
+        return self._clips.submit(request)
+
+    def _on_clip_saved(self, path):
+        self._refresh_list()
+        self._status_bar.showMessage(f"Saved room clip: {os.path.basename(path)}", 5000)
+        if not self._is_recording:
+            self._recording_list.highlight_path(path)
+
     def _on_processing_completed(self, kind, path, output):
         self._busy_paths.discard(path)
         self._busy_kinds.pop(path, None)
         self._recording_list.set_processing(path, "", busy=False)
         self._refresh_list()
+        clips = getattr(self, "_clips", None)
+        if kind == "transcribe" and clips is not None:
+            clips.on_transcription_completed(path, output)
         if output:
             self._status_bar.showMessage(f"Saved: {os.path.basename(output)}", 8000)
         else:
@@ -1559,6 +1838,9 @@ class MainWindow(QMainWindow):
         self._busy_kinds.pop(path, None)
         self._recording_list.set_failure(path, kind, error)
         self._refresh_list()
+        clips = getattr(self, "_clips", None)
+        if kind == "transcribe" and clips is not None:
+            clips.on_transcription_failed(path, error)
         # The row shows Failed with See details; the dialog opens once, non-modal, so one
         # failed queued job cannot stall other jobs or shutdown.
         self._status_bar.showMessage(f"Processing failed: {os.path.basename(path)}")
@@ -2096,9 +2378,10 @@ class MainWindow(QMainWindow):
 
         An existing copy raises FileExistsError unless overwrite is set.
         """
-        name = os.path.basename(source)
-        folder = os.path.join(self.config["output_dir"], os.path.splitext(name)[0])
-        dest = os.path.join(folder, name)
+        stem, extension = os.path.splitext(os.path.basename(source))
+        name = name_part(stem) or stem
+        folder = os.path.join(self.config["output_dir"], name)
+        dest = os.path.join(folder, name + extension)
         if os.path.exists(dest) and not overwrite:
             raise FileExistsError(dest)
         os.makedirs(folder, exist_ok=True)
@@ -2106,7 +2389,12 @@ class MainWindow(QMainWindow):
         self._refresh_list()
         return dest
 
-    def _open_settings(self):
+    def _notify_tray_if_hidden(self, title, message):
+        tray = getattr(self, "_tray_icon", None)
+        if tray is not None and not self.isVisible():
+            tray.showMessage(title, message)
+
+    def _open_settings(self, _checked=False, *, tab=None):
         dialog = SettingsDialog(
             self.config,
             self,
@@ -2114,7 +2402,10 @@ class MainWindow(QMainWindow):
             meeting_detector=self._native_meeting_detector,
             lifecycle=self._lifecycle,
             api=self._api,
+            room_buffer=self._room_buffer,
         )
+        if tab is not None:
+            dialog.select_tab(tab)
         if dialog.exec():
             self.config = dialog.get_config()
             save_config(self.config)
@@ -2122,6 +2413,7 @@ class MainWindow(QMainWindow):
                 self._slides.set_tuning(SlideTuning.from_config(self.config.get("slide_tuning")))
             os.makedirs(self.config["output_dir"], exist_ok=True)
             self._refresh_list()
+            self._room_buffer.apply(self.config)
             self._sync_tray_icon()
             self._sync_meeting_detection()
             self._api.configure(self.config)
@@ -2142,27 +2434,25 @@ class MainWindow(QMainWindow):
             return
         if (
             not self._quitting
-            and not self._session_ending
-            and self._is_recording
-            and QMessageBox.question(
-                self, "Recording in Progress",
-                "A recording is in progress. Stop, save it and exit?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            ) != QMessageBox.StandardButton.Yes
+            and not getattr(self, "_session_ending", False)
+            and not _confirm_quit(self, self)
         ):
             event.ignore()
             return
         self._quitting = True
+        _stop_tray_retry(self)
         if hasattr(self, "_lifecycle"):
             self._lifecycle.controller.shutdown()
             self._lifecycle.process()
             if self._lifecycle.controller.state != "idle":
                 event.ignore()
                 return
+        clips = getattr(self, "_clips", None)
         if (
             self._active_encoders
             or self._busy_paths
             or getattr(self, "_encoder_queue", ())
+            or (clips is not None and clips.is_running())
             or (hasattr(self, "_processing") and self._background_threads_running())
         ):
             self._status_bar.showMessage("Finishing background work before exit.", 8000)
@@ -2177,6 +2467,10 @@ class MainWindow(QMainWindow):
         self._calendar_meeting_detector.stop()
         self._lifecycle.close()
         self._capture_session.close()
+        if clips is not None:
+            clips.shutdown()
+        if hasattr(self, "_room_buffer") and self._room_buffer is not None:
+            self._room_buffer.shutdown()
         self._api.close()
         if self._tray_icon is not None:
             self._tray_icon.hide()

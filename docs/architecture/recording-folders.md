@@ -3,11 +3,14 @@
 ## Decision
 
 Each recording has its own folder in the output folder, named by its start time and, when the
-recorder saw it, the meeting subject: `2026-11-04 10-00-00 - Weekly sync`, or
-`2026-11-04 10-00-00` without a subject. The folder holds the M4A and everything made from it,
+recorder saw it, the meeting subject: `20261104-100000-Weekly-sync`, or `20261104-100000`
+without a subject. Spaces, brackets and hyphens in the subject become one `-`
+(`naming.name_part`), so the name needs no quoting in a shell or a link. The folder holds the M4A and everything made from it,
 with the same name as the folder: transcript `.md`, AI summary `.summary.md`, live subtitles
-`.live.md`, speaker files `.speakers.md` and `.speakers.json`, and the slide snapshots with
-their `slides.md` index. Move to folder moves the whole folder. The owner asked for this on
+`.live.md`, speaker files `.speakers.md` and `.speakers.json`, room buffer metadata
+(`<name>.room.json`) for clips saved from the room buffer ([room buffer](room-buffer.md)), and
+the slide snapshots with their `slides.md` index. Move to folder moves the whole folder. The
+owner asked for this on
 2026-11-04, so that a call is one unit to find, move and archive.
 
 - **The name comes from the meeting title only.** Meeting Recorder cannot read the participant
@@ -45,18 +48,21 @@ calendar) and, on Windows, the title of a Meet or Teams browser window, also a m
 wins. The title stays on this computer.
 
 **New recording** (`recordings/manager.py`). At stop, `new_recording_path(output_dir, started,
-title)` creates the folder and returns `<folder>/<folder name>.m4a`; a taken name gets ` (2)`,
-` (3)`. The encoder publishes the M4A there, then `_write_pending_sidecars` writes the live
+title)` creates the folder and returns `<folder>/<folder name>.m4a`; a taken name gets `-2`,
+`-3`. The encoder publishes the M4A there, then `_write_pending_sidecars` writes the live
 files beside it and `finalize_folder` moves the snapshots into the folder. When encoding fails,
 `remove_empty_folder` removes the empty folder; the WAVs stay for recovery. A recovered capture
 is named by the creation time of its microphone WAV, the start of the recording.
-**Add** copies an audio file into a new folder named after the file.
+**Add** copies an audio file into a new folder named after the file, spaces and brackets
+replaced the same way (`Imported call.mp3` becomes `Imported-call/Imported-call.mp3`).
 
 **Library.** `RecordingManager.scan` lists `<output>/<name>/<name>.m4a` and any M4A directly in
 the output folder. `Recording.folder` is the recording's folder, or `""` for a recording
-directly in the output folder. The Slides badge (`SLIDES`) shows when `slides.md` exists and
-opens the folder. The row menu **⋯** has **Open folder** and **Copy folder name**; Copy is
-disabled for a recording without its own folder, and Open then opens the output folder.
+directly in the output folder, and `Recording.room` is true when a sibling room sidecar exists
+(`room_sidecar_path`). The Slides badge (`SLIDES`) shows when `slides.md` exists and opens the
+folder; room buffer clips show a blue `BUFFER` badge. The row menu **⋯** has **Open folder**
+and **Copy folder name**; Copy is disabled for a recording without its own folder, and Open
+then opens the output folder.
 
 **Move, rename, delete.** `_transfer` creates the target folder and refuses one that exists,
 so two recordings never mix. It moves the M4A, the sidecars and the snapshot files with the
@@ -66,8 +72,12 @@ removes the M4A, the sidecars, the snapshots and `slides.md`, then the folder if
 
 **Migration.** `MainWindow.__init__` calls `RecordingManager.migrate` before the first list.
 Each M4A directly in the output folder (hidden staging files excluded) moves into its own
-folder: `Recording 2026-11-04 10-00-00 1a2b3c4d` becomes `2026-11-04 10-00-00`, other names
-keep their name. A `<recording>.slides/` folder of the first slides version moves into the new
+folder: `Recording 2026-11-04 10-00-00 1a2b3c4d` becomes
+`20261104-100000`, other names get spaces and brackets replaced. Each folder `<X>/<X>.m4a`
+with an old spaced name moves, with all its files, to the current name
+(`naming.current_name`): `2026-11-04 10-00-00 - Weekly sync (2)` becomes
+`20261104-100000-Weekly-sync-2`. Room clips whose sidecar `linked_to` named a renamed
+recording are pointed at the new name. A `<recording>.slides/` folder of the first slides version moves into the new
 folder, with `index.md` renamed to `slides.md`. A recording in use, for example locked by a CLI
 transcription, stays and is tried again at the next start; the status bar names the count.
 
@@ -81,6 +91,7 @@ transcription, stays and is tried again at the next start; the status bar names 
 - Migration runs only for the current output folder, at start-up. Changing the output folder
   in Settings lists old recordings there as they are until the next start.
 - The transcript inside a migrated folder still has the old name in its heading.
+- A path to a recording saved outside the app (a note, a link) breaks after the rename.
 
 ## Verification
 

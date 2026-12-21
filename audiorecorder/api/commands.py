@@ -5,15 +5,21 @@ dialog would hold the request until somebody clicks. Every refusal is an ApiErro
 """
 
 import os
+import re
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from PyQt6.QtCore import QTimer
 
 from audiorecorder import secrets
 from audiorecorder.api.server import ApiError
-from audiorecorder.config import save_config
+from audiorecorder.config import DEFAULTS, save_config
 from audiorecorder.recordings.manager import SLIDES, RecordingManager
+from audiorecorder.roombuffer.clips import ClipRequest, linked_clip_from_recording, read_sidecar
+from audiorecorder.roombuffer.protocol import format_utc, parse_utc, utc_now
+from audiorecorder.roombuffer.storage import list_segments
+from audiorecorder.roombuffer.timeline import activity as buffer_activity_report
 from audiorecorder.slides.store import INDEX as SLIDES_INDEX
 from audiorecorder.slides.store import LEGACY_SUFFIX
 from audiorecorder.subtitles.speaker_document import resolve_speaker
@@ -29,6 +35,8 @@ SETTINGS = {
 # Characters Windows refuses in a file name; the other systems refuse a subset of them.
 FORBIDDEN_NAME_CHARACTERS = set('<>:"/\\|?*')
 QUIT_DELAY_MS = 200
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)([dhms])", re.IGNORECASE)
+_LOCAL_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$")
 
 
 class RemoteControl:
@@ -53,6 +61,12 @@ class RemoteControl:
             ("POST", "/v1/dictation"): self.dictation,
             ("GET", "/v1/settings"): self.settings,
             ("POST", "/v1/settings"): self.change_settings,
+            ("GET", "/v1/buffer/status"): self.buffer_status,
+            ("GET", "/v1/buffer/activity"): self.buffer_activity,
+            ("POST", "/v1/buffer/clip"): self.buffer_clip,
+            ("GET", "/v1/buffer/job"): self.buffer_job,
+            ("POST", "/v1/buffer/pause"): self.buffer_pause,
+            ("POST", "/v1/buffer/resume"): self.buffer_resume,
             ("POST", "/v1/window/show"): self.show_window,
             ("POST", "/v1/app/quit"): self.quit,
         }
@@ -352,6 +366,292 @@ class RemoteControl:
             "transcription_status": recording.transcription_status or None,
             "processing": self._window.recording_busy(recording.path),
             "failure": {"kind": failure[0], "message": str(failure[1])} if failure else None,
+            "room_buffer": recording.room,
+        }
+
+    # --- Room buffer ---
+
+    def _require_buffer(self):
+        service = getattr(self._window, "_room_buffer", None)
+        if service is None or not service.supported:
+            raise ApiError(
+                409,
+                "buffer_unsupported",
+                "Room buffer is only supported on Windows.",
+            )
+        return service
+
+    def buffer_status(self, query, body):
+        service = self._require_buffer()
+        st = service.status()
+        cfg = self._window.config
+        return {
+            "state": st.state,
+            "enabled": bool(cfg.get("room_buffer_enabled", False)),
+            "mic": st.mic or None,
+            "kept_seconds": st.kept_seconds,
+            "size_bytes": st.size_bytes,
+            "oldest": format_utc(st.oldest) if st.oldest else None,
+            "paused_until": format_utc(st.paused_until) if st.paused_until else None,
+            "last_audio_at": format_utc(st.last_audio_at) if st.last_audio_at else None,
+            "last_speech_at": format_utc(st.last_speech_at) if st.last_speech_at else None,
+            "started_at": format_utc(st.started_at) if st.started_at else None,
+            "error": st.error or None,
+            "gaps": [{"at": format_utc(g.at), "reason": g.reason} for g in st.gaps],
+            "retention_hours": cfg.get("room_buffer_hours", DEFAULTS["room_buffer_hours"]),
+            "max_transcribe_minutes": cfg.get(
+                "room_buffer_max_transcribe_minutes",
+                DEFAULTS["room_buffer_max_transcribe_minutes"],
+            ),
+        }
+
+    def buffer_activity(self, query, body):
+        service = self._require_buffer()
+        now = service._clock() if hasattr(service, "_clock") else utc_now()
+        last_raw = query.get("last")
+        from_raw = query.get("from")
+        to_raw = query.get("to")
+        if last_raw is not None and (from_raw is not None or to_raw is not None):
+            raise ApiError(400, "bad_range", "Give either last or from/to, not both.")
+        if to_raw is not None and from_raw is None:
+            raise ApiError(400, "bad_range", "to requires from.")
+        if from_raw is not None:
+            start = _parse_moment(from_raw, now)
+            end = _parse_moment(to_raw, now) if to_raw is not None else now
+        else:
+            duration = _parse_duration(last_raw if last_raw is not None else "3h")
+            end = now
+            start = now - duration
+        if end <= start:
+            raise ApiError(400, "bad_range", "The end of the range must be after its start.")
+        report = buffer_activity_report(service.folder, start, end)
+        return {
+            "start": format_utc(report.start),
+            "end": format_utc(report.end),
+            "threshold_dbfs": round(report.threshold_dbfs, 1),
+            "covered": [
+                {
+                    "start": format_utc(item.start),
+                    "end": format_utc(item.end),
+                    "seconds": round(item.seconds, 1),
+                }
+                for item in report.covered
+            ],
+            "gaps": [
+                {
+                    "start": format_utc(gap.start),
+                    "end": format_utc(gap.end),
+                    "seconds": round(gap.seconds, 1),
+                    "reason": gap.reason,
+                }
+                for gap in report.gaps
+            ],
+            "speech": [
+                {
+                    "start": format_utc(block.start),
+                    "end": format_utc(block.end),
+                    "seconds": round(block.seconds, 1),
+                    "peak_dbfs": block.peak_dbfs,
+                }
+                for block in report.speech
+            ],
+        }
+
+    def buffer_clip(self, query, body):
+        service = self._require_buffer()
+        now = service._clock() if hasattr(service, "_clock") else utc_now()
+        last_raw = body.get("last")
+        from_raw = body.get("from")
+        to_raw = body.get("to")
+        extend_raw = body.get("extend")
+        after_raw = body.get("after")
+        transcribe = _bool(body, "transcribe", default=False)
+        allow_long = _bool(body, "allow_long", default=False)
+
+        selectors = sum(x is not None for x in (last_raw, from_raw, extend_raw, after_raw))
+        if selectors != 1:
+            raise ApiError(
+                400, "bad_range", "Specify exactly one of last, from, extend, or after."
+            )
+        if to_raw is not None and from_raw is None:
+            raise ApiError(400, "bad_range", "to requires from.")
+
+        if last_raw is not None:
+            last_delta = _parse_duration(last_raw)
+            requested_seconds = last_delta.total_seconds()
+            request = ClipRequest(
+                last=last_delta,
+                transcribe=transcribe,
+                allow_long=allow_long,
+                origin="api",
+            )
+        elif from_raw is not None:
+            start = _parse_moment(from_raw, now)
+            end = _parse_moment(to_raw, now) if to_raw is not None else None
+            effective_end = end if end is not None else now
+            if effective_end <= start:
+                raise ApiError(400, "bad_range", "The end of the range must be after its start.")
+            requested_seconds = (effective_end - start).total_seconds()
+            request = ClipRequest(
+                start=start,
+                end=end,
+                transcribe=transcribe,
+                allow_long=allow_long,
+                origin="api",
+            )
+        elif extend_raw is not None:
+            ref_str, dur_raw = _parse_extend_spec(extend_raw)
+            duration = _parse_duration(dur_raw)
+            rec = self._find(ref_str)
+            linked = linked_clip_from_recording(rec.path, self._id(rec.path))
+            if linked is None:
+                raise ApiError(
+                    409,
+                    "not_a_buffer_clip",
+                    f"Recording {ref_str!r} is not a room buffer clip.",
+                )
+            segments = list_segments(service.folder)
+            if not segments or linked.actual_start <= segments[0].start:
+                raise ApiError(
+                    409,
+                    "no_earlier_audio",
+                    "No earlier audio is retained before that clip.",
+                )
+            requested_seconds = duration.total_seconds()
+            request = ClipRequest(
+                extend=(ref_str, duration),
+                linked=linked,
+                transcribe=transcribe,
+                allow_long=allow_long,
+                origin="api",
+            )
+        else:
+            if not isinstance(after_raw, str) or not after_raw.strip():
+                raise ApiError(400, "bad_range", "after must name a recording reference.")
+            rec = self._find(after_raw)
+            linked = linked_clip_from_recording(rec.path, self._id(rec.path))
+            if linked is None:
+                raise ApiError(
+                    409,
+                    "not_a_buffer_clip",
+                    f"Recording {after_raw!r} is not a room buffer clip.",
+                )
+            if linked.actual_end >= now:
+                raise ApiError(
+                    409,
+                    "no_later_audio",
+                    "No later audio is available after that clip yet.",
+                )
+            if service.status().state != "recording":
+                segments = list_segments(service.folder)
+                if not segments or linked.actual_end >= segments[-1].end:
+                    raise ApiError(
+                        409,
+                        "no_later_audio",
+                        "No later audio is retained after that clip.",
+                    )
+            requested_seconds = (now - linked.actual_end).total_seconds()
+            request = ClipRequest(
+                after=after_raw,
+                linked=linked,
+                transcribe=transcribe,
+                allow_long=allow_long,
+                origin="api",
+            )
+
+        if transcribe:
+            if not secrets.get_api_key():
+                raise ApiError(409, "no_api_key", "No Soniox API key is configured in Settings.")
+            max_minutes = int(
+                self._window.config.get(
+                    "room_buffer_max_transcribe_minutes",
+                    DEFAULTS["room_buffer_max_transcribe_minutes"],
+                )
+            )
+            if requested_seconds > max_minutes * 60 and not allow_long:
+                raise ApiError(
+                    409,
+                    "too_long",
+                    f"Requested clip is {requested_seconds / 60:.1f} min, over the "
+                    f"{max_minutes} min limit; pass allow_long: true to transcribe it.",
+                )
+
+        job = self._window.submit_clip(request)
+        return {"job": self._job_summary(job)}
+
+    def buffer_job(self, query, body):
+        self._require_buffer()
+        job_id = query.get("id")
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ApiError(400, "bad_request", "Pass id to query a clip job.")
+        job = self._window._clips.get(job_id)
+        if job is None:
+            raise ApiError(404, "unknown_job", f"No clip job {job_id!r}.")
+        return self._describe_job(job)
+
+    def buffer_pause(self, query, body):
+        service = self._require_buffer()
+        now = service._clock() if hasattr(service, "_clock") else utc_now()
+        until_raw = body.get("until")
+        minutes_raw = body.get("minutes")
+        if until_raw is not None and minutes_raw is not None:
+            raise ApiError(400, "bad_request", "Give either minutes or until, not both.")
+        if until_raw is not None:
+            until = _parse_moment(until_raw, now)
+            if until <= now:
+                raise ApiError(400, "bad_request", "until must be in the future.")
+        else:
+            if minutes_raw is None:
+                minutes_raw = 60
+            if isinstance(minutes_raw, bool) or not isinstance(minutes_raw, (int, float)):
+                raise ApiError(400, "bad_request", "minutes must be a positive number.")
+            if minutes_raw <= 0:
+                raise ApiError(400, "bad_request", "minutes must be greater than zero.")
+            until = now + timedelta(minutes=float(minutes_raw))
+        service.pause(until)
+        return self.buffer_status(query, {})
+
+    def buffer_resume(self, query, body):
+        service = self._require_buffer()
+        service.resume()
+        return self.buffer_status(query, {})
+
+    @staticmethod
+    def _job_summary(job):
+        return {
+            "id": job.id,
+            "state": job.state,
+            "error": job.error or None,
+            "error_code": job.error_code or None,
+        }
+
+    def _describe_job(self, job):
+        recording_desc = None
+        sidecar = job.sidecar
+        if job.recording is not None:
+            if sidecar is None:
+                sidecar = read_sidecar(job.recording)
+            target_norm = os.path.normcase(os.path.abspath(str(job.recording)))
+            for rec in self._scan():
+                if os.path.normcase(os.path.abspath(rec.path)) == target_norm:
+                    recording_desc = self._describe(rec)
+                    break
+        sidecar = sidecar or {}
+        actual = sidecar.get("actual")
+        started_at = sidecar.get("started_at") or (
+            actual.get("start") if isinstance(actual, dict) else None
+        )
+        return {
+            "job": self._job_summary(job),
+            "recording": recording_desc,
+            "started_at": started_at,
+            "actual": actual,
+            "snap": sidecar.get("snap"),
+            "truncated_at_oldest": bool(sidecar.get("truncated_at_oldest", False)),
+            "gaps": sidecar.get("gaps", []),
+            "offsets": sidecar.get("offsets", []),
+            "linked_to": sidecar.get("linked_to"),
+            "relation": sidecar.get("relation"),
         }
 
     # --- Dictation, settings, application ---
@@ -404,7 +704,7 @@ class RemoteControl:
         if state != "idle":
             raise ApiError(409, "recording", f"Stop the recording first; the state is {state}.")
         # After the answer is on its way: quitting stops this server.
-        QTimer.singleShot(QUIT_DELAY_MS, self._window._quit_from_tray)
+        QTimer.singleShot(QUIT_DELAY_MS, self._window.quit_without_prompt)
         return {}
 
 
@@ -420,3 +720,69 @@ def _text(body, key):
     if not isinstance(value, str) or not value.strip():
         raise ApiError(400, "bad_request", f"{key} must be a non-empty string.")
     return value
+
+
+def _parse_extend_spec(value):
+    if isinstance(value, dict):
+        ref = value.get("recording")
+        duration = value.get("duration")
+    elif isinstance(value, list) and len(value) == 2:
+        ref, duration = value
+    else:
+        raise ApiError(
+            400,
+            "bad_range",
+            "extend must be {'recording': '<ref>', 'duration': '<duration>'}.",
+        )
+    if not isinstance(ref, str) or not ref.strip():
+        raise ApiError(400, "bad_range", "extend.recording must be a non-empty string.")
+    return ref, duration
+
+
+def _parse_duration(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ApiError(400, "bad_range", f"Invalid duration {value!r}; use e.g. 30m or 1h30m.")
+    cleaned = value.strip()
+    pos = 0
+    total_seconds = 0.0
+    multipliers = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
+    for match in _DURATION_TOKEN_RE.finditer(cleaned):
+        if match.start() != pos:
+            raise ApiError(400, "bad_range", f"Invalid duration {value!r}; use e.g. 30m or 1h30m.")
+        amount = float(match.group(1))
+        unit = match.group(2).lower()
+        total_seconds += amount * multipliers[unit]
+        pos = match.end()
+    if pos != len(cleaned) or total_seconds <= 0.0:
+        raise ApiError(400, "bad_range", f"Invalid duration {value!r}; use e.g. 30m or 1h30m.")
+    return timedelta(seconds=total_seconds)
+
+
+def _parse_moment(value, now):
+    """Parse an ISO-8601 timestamp or local HH:MM[:SS] into a UTC datetime."""
+    if not isinstance(value, str) or not value.strip():
+        raise ApiError(400, "bad_range", f"Invalid timestamp {value!r}.")
+    cleaned = value.strip()
+    local_match = _LOCAL_TIME_RE.match(cleaned)
+    if local_match:
+        hour = int(local_match.group(1))
+        minute = int(local_match.group(2))
+        second = int(local_match.group(3) or 0)
+        local_now = now.astimezone()
+        try:
+            local_dt = local_now.replace(hour=hour, minute=minute, second=second, microsecond=0)
+        except ValueError:
+            raise ApiError(400, "bad_range", f"Invalid time {value!r}.") from None
+        return local_dt.astimezone(UTC)
+    try:
+        if cleaned.endswith(("Z", "z")):
+            return parse_utc(cleaned[:-1] + "Z")
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        raise ApiError(
+            400, "bad_range", f"Invalid timestamp {value!r}; use ISO-8601 or HH:MM."
+        ) from None
+    if parsed.tzinfo is None:
+        local_tz = now.astimezone().tzinfo
+        return parsed.replace(tzinfo=local_tz).astimezone(UTC)
+    return parsed.astimezone(UTC)

@@ -31,9 +31,16 @@ only a shell command, and the application needs no new dependency.
   or the absolute path. Only recordings the library lists can be named, so delete, rename and
   move cannot reach other files. The library lists M4A files only: an imported MP3 is copied
   but answers `recording: null`.
-- **Long jobs.** Start, stop, transcription and summary return at once. The client's `--wait`
-  polls status once a second up to `--timeout` (default 600 s); `stop --wait` reports the
-  recordings that are new after the save.
+- **Long jobs.** Start, stop, transcription, summary and room buffer clips return at once. The
+  client's `--wait` polls status (or `/v1/buffer/job` for clips) once a second up to `--timeout`
+  (default 600 s); `stop --wait` reports the recordings that are new after the save, and
+  `buffer clip --wait` returns the recording metadata, gaps and transcript text (unless
+  `--no-text` is passed).
+- **Room buffer routes (Windows).** `GET /v1/buffer/status`, `GET /v1/buffer/activity`,
+  `POST /v1/buffer/clip` (supporting `last`, `from`/`to`, `extend` and `after`),
+  `GET /v1/buffer/job`, `POST /v1/buffer/pause` and `POST /v1/buffer/resume`. Clips work on
+  retained segments even when the buffer is turned off. On macOS and Linux every buffer route
+  returns `409 buffer_unsupported`. See [room buffer](room-buffer.md).
 
 ## Entry points
 
@@ -56,6 +63,8 @@ only a shell command, and the application needs no new dependency.
   the skill and must run again after an update. A linked skill folder is left alone.
 - **Settings through the API** are limited to `language`, `translation_target`,
   `enable_translation` and `auto_transcribe`. The API cannot change its own access, the output
-  folder, devices or the Soniox key, and never returns the key or the token.
-- **Quit** is refused while a recording is not idle; a quit with saves or jobs pending finishes
-  them first, as the window's close does.
+  folder, devices, the Soniox key, or room buffer enablement/microphone settings, and never
+  returns the key or the token.
+- **Quit** is refused while a recording is not idle; a quit with saves, clip jobs or
+  transcriptions pending finishes them first without showing a confirmation dialog
+  (`quit_without_prompt`).

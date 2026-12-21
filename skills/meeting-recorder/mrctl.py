@@ -127,15 +127,18 @@ class Client:
                           "message": f"The application did not answer within {LAUNCH_SECONDS} s."})
 
 
-def wait_until(check, timeout, what):
+def wait_until(check, timeout, what, extra=None):
     deadline = time.monotonic() + timeout
     while True:
         result = check()
         if result is not None:
             return result
         if time.monotonic() >= deadline:
-            raise Failure(5, {"ok": False, "code": "wait_timeout",
-                              "message": f"Still waiting for {what} after {timeout} s."})
+            payload = {"ok": False, "code": "wait_timeout",
+                       "message": f"Still waiting for {what} after {timeout} s."}
+            if extra:
+                payload.update(extra)
+            raise Failure(5, payload)
         time.sleep(POLL_SECONDS)
 
 
@@ -171,6 +174,97 @@ def wait_for_job(client, recording, kind, output, timeout):
         raise Failure(3, {"ok": False, "code": f"{kind}_failed",
                           "message": "The job ended without its output.", "recording": described})
     return {"ok": True, "recording": described}
+
+
+def _attach_transcript_text(response, no_text=False):
+    if no_text:
+        return response
+    recording = response.get("recording")
+    transcript = recording.get("transcript") if isinstance(recording, dict) else None
+    if transcript and os.path.isfile(transcript):
+        try:
+            text = Path(transcript).read_text(encoding="utf-8")
+        except OSError:
+            text = None
+        return {**response, "text": text}
+    return response
+
+
+def wait_for_buffer_job(client, job_id, timeout, no_text=False):
+    """Poll /v1/buffer/job until done/no_speech (exit 0), failed (3) or timeout (5)."""
+    def poll():
+        response = client.call("GET", "/v1/buffer/job", query={"id": job_id})
+        state = response["job"]["state"]
+        if state in ("done", "no_speech"):
+            return response
+        if state == "failed":
+            job = response["job"]
+            raise Failure(3, {
+                "ok": False,
+                "code": job.get("error_code") or "clip_failed",
+                "message": job.get("error") or "Clip job failed.",
+                **response,
+            })
+        if state in ("queued", "cutting", "transcribing"):
+            return None
+        raise ValueError(f"unknown buffer job state: {state}")
+
+    finished = wait_until(poll, timeout, f"buffer clip job {job_id}", extra={"job_id": job_id})
+    return _attach_transcript_text(finished, no_text=no_text)
+
+
+def _run_buffer(client, args):
+    sub = args.buffer_command
+    if sub == "status":
+        return client.call("GET", "/v1/buffer/status")
+    if sub == "activity":
+        query = {}
+        if args.last is not None:
+            query["last"] = args.last
+        if args.from_time is not None:
+            query["from"] = args.from_time
+        if args.to_time is not None:
+            query["to"] = args.to_time
+        return client.call("GET", "/v1/buffer/activity", query=query or None)
+    if sub == "clip":
+        body = {
+            "transcribe": bool(args.transcribe),
+            "allow_long": bool(args.allow_long),
+        }
+        if args.last is not None:
+            body["last"] = args.last
+        if args.from_time is not None:
+            body["from"] = args.from_time
+        if args.to_time is not None:
+            body["to"] = args.to_time
+        if args.extend is not None:
+            body["extend"] = {"recording": args.extend[0], "duration": args.extend[1]}
+        if args.after is not None:
+            body["after"] = args.after
+        result = client.call("POST", "/v1/buffer/clip", body)
+        if args.wait:
+            return wait_for_buffer_job(client, result["job"]["id"], args.timeout,
+                                       no_text=args.no_text)
+        return result
+    if sub == "job":
+        if args.wait:
+            return wait_for_buffer_job(client, args.job_id, args.timeout, no_text=args.no_text)
+        response = client.call("GET", "/v1/buffer/job", query={"id": args.job_id})
+        if response["job"]["state"] == "done":
+            return _attach_transcript_text(response, no_text=args.no_text)
+        return response
+    if sub == "pause":
+        body = {}
+        if args.until is not None:
+            body["until"] = args.until
+        elif args.minutes is not None:
+            body["minutes"] = args.minutes
+        else:
+            body["minutes"] = 60
+        return client.call("POST", "/v1/buffer/pause", body)
+    if sub == "resume":
+        return client.call("POST", "/v1/buffer/resume")
+    raise ValueError(f"unknown buffer command: {sub}")
 
 
 def run(args):
@@ -263,6 +357,8 @@ def run(args):
         if args.set:
             return client.call("POST", "/v1/settings", dict(args.set))
         return client.call("GET", "/v1/settings")
+    if command == "buffer":
+        return _run_buffer(client, args)
     if command == "show":
         return client.call("POST", "/v1/window/show")
     if command == "quit":
@@ -321,6 +417,46 @@ def parser():
     add("dictation", "push-to-talk dictation").add_argument("state", type=on_off)
     add("settings", "transcription settings").add_argument(
         "--set", type=setting_value, action="append", metavar="KEY=VALUE")
+    buf = add("buffer", "always-on room microphone buffer")
+    buf_sub = buf.add_subparsers(dest="buffer_command", required=True)
+
+    def add_buf(name, help_text, launch=False):
+        cmd = buf_sub.add_parser(name, help=help_text)
+        if launch:
+            cmd.add_argument("--launch", action="store_true",
+                             help="start the application first when it is not running")
+        return cmd
+
+    add_buf("status", "room buffer state, size, oldest segment and gaps", launch=True)
+    buf_activity = add_buf("activity", "covered ranges, gaps and speech blocks", launch=True)
+    buf_activity.add_argument("--last", help="relative window, e.g. 3h or 30m (default 3h)")
+    buf_activity.add_argument("--from", dest="from_time", help="start time (ISO-8601 or HH:MM)")
+    buf_activity.add_argument("--to", dest="to_time", help="end time (ISO-8601 or HH:MM)")
+    buf_clip = add_buf("clip", "cut a time range from the room buffer into the library",
+                       launch=True)
+    buf_clip.add_argument("--last", help="relative duration ending now, e.g. 15m or 30m")
+    buf_clip.add_argument("--from", dest="from_time", help="exact start (ISO-8601 or HH:MM)")
+    buf_clip.add_argument("--to", dest="to_time", help="exact end (ISO-8601 or HH:MM; default now)")
+    buf_clip.add_argument("--extend", nargs=2, metavar=("REF", "DURATION"),
+                          help="clip DURATION before buffer clip REF as linked Room-earlier")
+    buf_clip.add_argument("--after", metavar="REF",
+                          help="clip from buffer clip REF's end to now as linked Room-later")
+    buf_clip.add_argument("--transcribe", action="store_true",
+                          help="transcribe the clip with Soniox (billed)")
+    buf_clip.add_argument("--allow-long", action="store_true",
+                          help="allow transcribing above the configured minute cap")
+    buf_clip.add_argument("--no-text", action="store_true",
+                          help="omit transcript text from the JSON output")
+    waitable(buf_clip, "until the clip is cut and (if requested) transcribed")
+    buf_job = add_buf("job", "inspect or wait for a room buffer clip job", launch=True)
+    buf_job.add_argument("job_id", help="job id returned by buffer clip")
+    buf_job.add_argument("--no-text", action="store_true",
+                         help="omit transcript text from the JSON output")
+    waitable(buf_job, "until the clip job finishes")
+    buf_pause = add_buf("pause", "pause the room buffer for a duration or until a time")
+    buf_pause.add_argument("--minutes", type=float, help="pause for N minutes (default 60)")
+    buf_pause.add_argument("--until", help="pause until ISO-8601 timestamp or local HH:MM")
+    add_buf("resume", "resume a paused or disk-full-halted room buffer")
     add("show", "bring the window forward")
     add("quit", "quit the application")
     return root

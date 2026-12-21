@@ -1,6 +1,6 @@
 ---
 name: meeting-recorder
-description: "Control the Meeting Recorder desktop app on this computer through its local API: start or stop recording a call, check its state, transcribe or summarize a recording, read live subtitles, list, rename, move or delete recordings. Triggers: 'start recording the meeting', 'stop the recording and transcribe it', 'what did they say on the call', 'nahraj tenhle hovor', 'zastav nahrávání a přepiš to'."
+description: "Control the Meeting Recorder desktop app on this computer through its local API: start or stop recording a call, check its state, transcribe or summarize a recording, cut and transcribe clips from the always-on room microphone buffer, read live subtitles, list, rename, move or delete recordings. Triggers: 'start recording the meeting', 'stop the recording and transcribe it', 'what did they say on the call', 'what did we talk about in the room', 'transcribe the last 30 minutes from the room', 'nahraj tenhle hovor', 'zastav nahrávání a přepiš to', 'co jsme teď řešili v místnosti'."
 ---
 
 # Meeting Recorder
@@ -17,8 +17,15 @@ python <skill-directory>/mrctl.py <command> [options]
 
 - **Record only when the user asks for it now.** Never start a recording on your own initiative.
   The user is responsible for telling the other participants that the call is recorded.
-- **Billed actions only on request:** `transcribe`, `toggles --subtitles on` and
-  `toggles --live-speakers on` use paid Soniox minutes. `summarize` runs the local Claude CLI.
+- **Billed actions only on request:** `transcribe`, `buffer clip --transcribe`,
+  `toggles --subtitles on` and `toggles --live-speakers on` use paid Soniox minutes. `summarize`
+  runs the local Claude CLI.
+- **Room buffer clips:** call `buffer activity` first to inspect covered ranges, speech blocks and
+  gaps; start short (`--last 15m` or `--last 30m`) and use `--extend <ref> <duration>` or
+  `--after <ref>` instead of cutting a wider overlapping clip (each creates a linked recording so
+  only the new range is transcribed); pass `--transcribe` only when the user asks for text. On
+  exit 5 (`wait_timeout`), continue with `buffer job <job_id> --wait` instead of submitting a
+  duplicate clip.
 - **Irreversible actions only on an explicit request that names the recording:** `delete`, `move`,
   `rename`. Run `recordings` first and act on the `id` it returns, never on a guess.
 - **Every wait is bounded.** `--wait` stops after `--timeout` seconds (default 600) with exit 5.
@@ -49,6 +56,11 @@ python <skill-directory>/mrctl.py <command> [options]
 | `delete <ref>` | Delete the recording, its side files and slides |
 | `dictation on\|off` | Push-to-talk dictation mode |
 | `settings [--set key=value]...` | `language` (`cs`, `en`, `auto`), `translation_target` (`en`, `cs`), `enable_translation`, `auto_transcribe` |
+| `buffer status [--launch]` | Room buffer state (`off`, `recording`, `paused`, `missing`, `failed`, `unsupported`), kept duration, oldest segment, `last_audio_at`, `last_speech_at`, gaps |
+| `buffer activity [--launch] [--last 3h \| --from T [--to T]]` | Covered ranges, gaps with reasons, and speech blocks from the room buffer |
+| `buffer clip [--launch] (--last D \| --from T [--to T] \| --extend REF D \| --after REF) [--transcribe] [--allow-long] [--wait] [--no-text]` | Cut a room buffer range (or earlier/later linked clip) into the library; `--wait` prints paths, `started_at`, `gaps`, and transcript `text` unless `--no-text` |
+| `buffer job <job-id> [--launch] [--wait] [--no-text]` | Inspect or finish waiting for a room buffer clip job (use after exit 5) |
+| `buffer pause [--minutes N \| --until T]`, `buffer resume` | Pause the room buffer (closes the microphone) or resume it |
 | `show`, `quit` | Bring the window forward; quit (refused while recording) |
 
 `<ref>` is `latest`, the `id` from `recordings` (the path inside the output folder), the
@@ -61,6 +73,11 @@ python mrctl.py start --launch --wait          # record the call the user is in
 python mrctl.py stop --wait                     # saved[0] is the new recording
 python mrctl.py transcribe latest --wait        # then read recording.transcript
 python mrctl.py summarize latest --wait         # then read recording.summary
+python mrctl.py buffer activity --last 3h       # inspect room speech and gaps first
+python mrctl.py buffer clip --last 30m --transcribe --wait  # cut, snap start, print transcript
+python mrctl.py buffer clip --extend <id> 15m --transcribe --wait  # earlier part only
+python mrctl.py buffer clip --after <id> --transcribe --wait       # follow-up up to now
+python mrctl.py buffer job <job-id> --wait      # continue after exit 5 timeout
 ```
 
 ## Failures
@@ -79,6 +96,15 @@ reachable, `5` wait timed out.
 | `no_api_key` | The user must enter a Soniox API key in Settings |
 | `busy` | A job runs on that recording; wait with `recording <ref>` until `processing` is null |
 | `transcribe_failed`, `cleanup_failed` | Report `message` to the user |
+| `buffer_unsupported` | Room buffer runs on Windows only |
+| `bad_range` | Fix conflicting or malformed `--last` / `--from` / `--to` arguments |
+| `too_long` | Range exceeds the configured transcription cap; shorten it or pass `--allow-long` after confirming cost |
+| `unknown_recording` | Recording reference was not found; check `recordings` |
+| `not_a_buffer_clip` | `--extend` / `--after` target has no `.room.json` sidecar (not cut from the room buffer) |
+| `no_earlier_audio` | No retained buffer audio exists before the referenced clip's start |
+| `no_later_audio` | No retained buffer audio exists after the referenced clip's end |
+| `unknown_job` | Clip job id is unknown (jobs are kept only for the current app session) |
+| `no_audio` | No recorded room buffer audio covers the requested range; check `buffer activity` |
 
 ## Without Python
 
@@ -103,4 +129,9 @@ macOS, `~/.config/AudioRecorder` on Linux) and holds `url` and `token`. Every re
 | `POST /v1/recordings/delete` | `{"recording": "<id>"}` |
 | `POST /v1/dictation` | `{"active": true}` |
 | `GET /v1/settings`, `POST /v1/settings` | `{"language": "cs"}` |
+| `GET /v1/buffer/status` | |
+| `GET /v1/buffer/activity` | `?last=3h` or `?from=...&to=...` |
+| `POST /v1/buffer/clip` | `{"last": "30m"}` or `{"extend": {"recording": "<id>", "duration": "15m"}}` or `{"after": "<id>"}` (plus `transcribe`, `allow_long`) |
+| `GET /v1/buffer/job` | `?id=<job-id>` |
+| `POST /v1/buffer/pause`, `POST /v1/buffer/resume` | `{"minutes": 60}` or `{"until": "..."}` |
 | `POST /v1/window/show`, `POST /v1/app/quit` | |

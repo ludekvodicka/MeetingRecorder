@@ -95,7 +95,7 @@ def test_stop_with_audio_places_the_snapshots_in_the_recording_folder(
     w._on_encode_finished(output_path)
     folder = Path(output_path).parent
     assert folder.parent == tmp_path
-    assert folder.name.endswith(" - Weekly sync")
+    assert folder.name.endswith("-Weekly-sync")
     assert Path(output_path).name == folder.name + ".m4a"
     assert sorted(p.name for p in folder.iterdir()) == [
         "0001 00-00-04.jpg", "0002 00-01-30.jpg", "slides.md"]

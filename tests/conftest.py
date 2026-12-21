@@ -48,3 +48,75 @@ def isolate_native_window_watchers(monkeypatch):
             self.status.pop(bundle, None)
 
     monkeypatch.setattr(call_monitor, "WindowClosureWatcher", Watcher)
+
+
+@pytest.fixture(autouse=True)
+def isolate_room_buffer(monkeypatch, tmp_path):
+    # Never touch the real user's room-buffer folder or spawn real microphone workers in tests.
+    from audiorecorder.roombuffer import service, storage
+
+    monkeypatch.setenv(storage.BUFFER_DIR_ENV, str(tmp_path / "room-buffer"))
+
+    class _NoopChild:
+        stdin = None
+        stdout = None
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(service, "spawn_worker_process", lambda *_a, **_kw: _NoopChild())
+
+
+@pytest.fixture(autouse=True)
+def isolate_windows_login(monkeypatch):
+    # Never read or modify the real HKCU Run registry key during tests (V7).
+    from audiorecorder import windows_login
+
+    store: dict[str, str] = {}
+
+    class _FakeKey:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeWinreg:
+        HKEY_CURRENT_USER = object()
+        REG_SZ = 1
+
+        @staticmethod
+        def OpenKey(hive, subkey):
+            return _FakeKey()
+
+        @staticmethod
+        def CreateKey(hive, subkey):
+            return _FakeKey()
+
+        @staticmethod
+        def QueryValueEx(key, name):
+            if name not in store:
+                raise FileNotFoundError(name)
+            return store[name], _FakeWinreg.REG_SZ
+
+        @staticmethod
+        def SetValueEx(key, name, reserved, kind, value):
+            store[name] = value
+
+        @staticmethod
+        def DeleteValue(key, name):
+            if name not in store:
+                raise FileNotFoundError(name)
+            del store[name]
+
+    monkeypatch.setattr(
+        windows_login, "_get_winreg", lambda reg=None: _FakeWinreg if reg is None else reg
+    )
+
+

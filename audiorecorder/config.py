@@ -30,7 +30,10 @@ DEFAULT_SUMMARY_PROMPT = (
     'to "{summary_name}", in the language of the transcript.'
 )
 
+CONFIG_VERSION = 1
+
 DEFAULTS = {
+    "config_version": CONFIG_VERSION,
     "output_dir": str(Path.home() / "MeetingRecorder"),
     # Primary language of the transcript. When translation is on and the recording turns
     # out to be in another language, it is translated into this one.
@@ -88,21 +91,51 @@ DEFAULTS = {
     "api_enabled": False,
     "api_port": 47321,
     "api_token": None,
+    # Always-on room microphone buffer; opt-in and Windows-only.
+    "room_buffer_enabled": False,
+    "room_buffer_mic": None,
+    "room_buffer_hours": 2,
+    "room_buffer_bitrate": 24000,
+    "room_buffer_silence_minutes": 3,
+    "room_buffer_max_transcribe_minutes": 180,
+    "room_buffer_paused_until": "",
 }
 
 API_PORT_RANGE = (1024, 65535)
+ROOM_BUFFER_BITRATES = (16000, 24000, 32000)
+
+
+class ConfigVersionError(ValueError):
+    """Raised when a settings file carries a newer or invalid config_version."""
+
+
+def migrate(stored):
+    version = stored.get("config_version", 0)
+    if type(version) is not int:
+        raise ConfigVersionError(f"Invalid config_version: {version!r}")
+    if version == 0:
+        return {**stored, "config_version": CONFIG_VERSION}
+    elif version == CONFIG_VERSION:
+        return stored
+    else:
+        raise ConfigVersionError(f"Unsupported config_version: {version}")
 
 
 _DELAY_RANGES = {
     "auto_start_delay_seconds": (5, 120),
     "auto_stop_delay_seconds": (5, 120),
     "meeting_end_grace_seconds": (15, 180),
+    "room_buffer_hours": (1, 336),
+    "room_buffer_silence_minutes": (1, 30),
+    "room_buffer_max_transcribe_minutes": (1, 1440),
 }
 
 
 def validated_config(stored):
     """Migrate known values without discarding unrelated user settings."""
+    stored = migrate(stored)
     cfg = {**DEFAULTS, **stored}
+    cfg["config_version"] = CONFIG_VERSION
     for key, default in DEFAULTS.items():
         value = cfg[key]
         if isinstance(default, bool) and type(value) is not bool:
@@ -116,6 +149,19 @@ def validated_config(stored):
     for key in ("system_source_name", "mic_source_name"):
         if cfg[key] is not None and not isinstance(cfg[key], str):
             cfg[key] = None
+    if not isinstance(cfg["room_buffer_mic"], str) or not cfg["room_buffer_mic"].strip():
+        cfg["room_buffer_mic"] = None
+    bitrate = cfg["room_buffer_bitrate"]
+    if type(bitrate) is not int or bitrate not in ROOM_BUFFER_BITRATES:
+        cfg["room_buffer_bitrate"] = DEFAULTS["room_buffer_bitrate"]
+    paused_until = cfg["room_buffer_paused_until"]
+    if not isinstance(paused_until, str) or not paused_until.strip():
+        cfg["room_buffer_paused_until"] = ""
+    else:
+        try:
+            datetime.fromisoformat(paused_until.strip().replace("Z", "+00:00"))
+        except ValueError:
+            cfg["room_buffer_paused_until"] = ""
     if not isinstance(cfg["account_broker_command"], str):
         cfg["account_broker_command"] = ""
     if not isinstance(cfg["output_dir"], str) or not cfg["output_dir"].strip():

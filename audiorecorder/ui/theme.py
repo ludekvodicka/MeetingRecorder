@@ -56,6 +56,7 @@ TOKENS = {
         "success.soft": "rgba(70,207,134,0.13)",
         "warning": "#F2B550",
         "warning.soft": "rgba(242,181,80,0.13)",
+        "warning.border": "rgba(242,181,80,0.45)",
         "error": "#FF6B70",
         "error.soft": "rgba(255,107,112,0.10)",
         "error.border": "rgba(255,107,112,0.45)",
@@ -110,6 +111,7 @@ TOKENS = {
         "success.soft": "rgba(22,138,80,0.10)",
         "warning": "#965400",
         "warning.soft": "rgba(214,138,0,0.12)",
+        "warning.border": "rgba(214,138,0,0.40)",
         "error": "#BF2930",
         "error.soft": "rgba(217,45,53,0.07)",
         "error.border": "rgba(200,50,58,0.40)",
@@ -168,6 +170,13 @@ QPushButton[variant="danger"] { background-color: @rec.fill; border: 1px solid @
 QPushButton[variant="danger"]:hover { background-color: @rec.fillHover;
     border-color: @rec.fillHover; }
 QPushButton[variant="danger"]:pressed { background-color: @rec.fillPressed; }
+QPushButton[variant="dangerOutline"] { background-color: @bg.raised;
+    border: 1px solid @error.border; color: @error; }
+QPushButton[variant="dangerOutline"]:hover { background-color: @error.soft;
+    border-color: @error; }
+QFrame#warningCard { background-color: @warning.soft; border: 1px solid @warning.border;
+    border-radius: 8px; }
+QFrame#warningCard QLabel#warningTitle { color: @warning; font-weight: 600; }
 QPushButton[pill="true"] { min-height: 30px; max-height: 30px; border-radius: 16px;
     padding: 0px 16px 0px 12px; }
 

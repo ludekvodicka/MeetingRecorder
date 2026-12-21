@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -27,7 +28,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from audiorecorder import macos_login, secrets
+from audiorecorder import macos_login, secrets, windows_login
 from audiorecorder.api.discovery import RECORD_PATH, new_token
 from audiorecorder.api.skill import SKILL_SOURCE, install_skill
 from audiorecorder.audio.backend import SYSTEM_SOURCE_NONE, create_backend
@@ -35,9 +36,47 @@ from audiorecorder.config import API_PORT_RANGE, DEFAULTS
 from audiorecorder.meetings.browser_agent import DOWNLOAD_URL, extension_folder, host_manifests
 from audiorecorder.meetings.native_calls import PROFILES, qualification_key
 from audiorecorder.readiness import CredentialProbe, microphone_permission
+from audiorecorder.roombuffer import storage as room_buffer_storage
 from audiorecorder.slides.selector import RANGES as SLIDE_RANGES
 from audiorecorder.slides.selector import SlideTuning
 from audiorecorder.ui import icons, theme
+from audiorecorder.ui.widgets import Dot
+
+ROOM_BUFFER_QUALITIES = (
+    (16000, "Compact, 16 kbit/s (about 7 MB per hour)"),
+    (24000, "Speech, 24 kbit/s (about 11 MB per hour)"),
+    (32000, "Higher, 32 kbit/s (about 14 MB per hour)"),
+)
+
+
+def _format_kept_duration(seconds: float) -> str:
+    total_minutes = max(0, int(seconds // 60))
+    days, rem_min = divmod(total_minutes, 24 * 60)
+    hours, minutes = divmod(rem_min, 60)
+    if days > 0:
+        return f"{days} d {hours} h" if hours else f"{days} d"
+    if hours > 0:
+        return f"{hours} h {minutes} m" if minutes else f"{hours} h"
+    return f"{minutes} m"
+
+
+def _format_size(size_bytes: int) -> str:
+    if size_bytes >= 1_000_000_000:
+        return f"{size_bytes / 1_000_000_000:.1f} GB"
+    if size_bytes >= 1_000_000:
+        return f"{round(size_bytes / 1_000_000)} MB"
+    if size_bytes >= 1_000:
+        return f"{round(size_bytes / 1_000)} KB"
+    return f"{size_bytes} B"
+
+
+def _format_estimated_size(hours: int, bitrate: int) -> str:
+    # Opus audio payload plus 10 bytes/s of .levels envelope data.
+    est_bytes = hours * 3600.0 * (bitrate / 8.0 + 10.0)
+    if est_bytes >= 500_000_000:
+        return f"hours (about {est_bytes / 1_000_000_000:.1f} GB)"
+    mb = max(1, round(est_bytes / 1_000_000))
+    return f"hours (about {mb} MB)"
 
 COPIED_SECONDS = 1.5
 # Slide tuning fields: label, unit, decimals, step, tooltip.
@@ -84,12 +123,28 @@ SCREEN_SHARE = 0.9
 class SettingsDialog(QDialog):
     def __init__(
         self, config, parent=None, browser_agent=None, meeting_detector=None, lifecycle=None,
-        api=None,
+        api=None, room_buffer=None,
     ):
         super().__init__(parent)
         self.config = dict(config)
         self._lifecycle = lifecycle
         self._api = api
+        self._room_buffer = room_buffer
+        self._room_buffer_enabled = None
+        self._room_buffer_mic = None
+        self._room_buffer_hours = None
+        self._room_buffer_bitrate = None
+        self._room_buffer_silence = None
+        self._room_buffer_size_hint = None
+        self._room_buffer_folder_edit = None
+        self._room_buffer_dot = None
+        self._room_buffer_status_line = None
+        self._room_buffer_status_detail = None
+        self._room_buffer_delete_btn = None
+        self._room_buffer_autostart_card = None
+        self._room_buffer_autostart_btn = None
+        self._windows_login = None
+        self._windows_login_original = False
         self._login_original = self.config.get("launch_at_login", False)
         self._credential_status = "Unknown"
         self._credential_probe = CredentialProbe(self)
@@ -126,6 +181,10 @@ class SettingsDialog(QDialog):
         readiness_page = self._page("Readiness")
         slides_page = self._page("Slides")
         self._build_slides_page(slides_page[1])
+        room_buffer_page = None
+        if sys.platform == "win32":
+            room_buffer_page = self._page("Room buffer")
+            self._build_room_buffer_page(room_buffer_page[1])
         agents_page = self._page("AI agents")
         self._build_agents_page(agents_page[1])
         layout = general_page[1]
@@ -188,6 +247,24 @@ class SettingsDialog(QDialog):
             "the tray icon opens it again.")
         self._minimize_to_tray.setChecked(self.config.get("minimize_to_tray", False))
         general_layout.addRow("", self._minimize_to_tray)
+
+        self._windows_login = QCheckBox("Start Meeting Recorder when I sign in to Windows")
+        self._windows_login_original = (
+            windows_login.is_enabled() if sys.platform == "win32" else False
+        )
+        self._windows_login.setChecked(self._windows_login_original)
+        self._windows_login.toggled.connect(self._sync_room_buffer_autostart_card)
+        self._windows_login_help = QLabel(
+            "Starts hidden in the tray. Meeting detection, dictation and the room buffer "
+            "are ready without opening the window."
+        )
+        self._windows_login_help.setObjectName("help")
+        self._windows_login_help.setWordWrap(True)
+        general_layout.addRow("", self._windows_login)
+        general_layout.addRow("", self._windows_login_help)
+        general_layout.setRowVisible(self._windows_login, sys.platform == "win32")
+        general_layout.setRowVisible(self._windows_login_help, sys.platform == "win32")
+        self._sync_room_buffer_autostart_card()
         self._start_delay = QSpinBox()
         self._stop_delay = QSpinBox()
         self._end_grace = QSpinBox()
@@ -306,6 +383,8 @@ class SettingsDialog(QDialog):
         self._browser_status.setTextFormat(Qt.TextFormat.PlainText)
         self._refresh_browser_status()
         self._ready_timer.timeout.connect(self._refresh_browser_status)
+        if self._room_buffer_status_line is not None:
+            self._ready_timer.timeout.connect(self._refresh_room_buffer_status)
         self._meeting_detection.toggled.connect(self._refresh_browser_status)
         detection_layout.addRow("Browser agent", self._browser_status)
         browser_help = QLabel("Needs Agent access and the Meetings tools in each browser profile.")
@@ -470,9 +549,257 @@ class SettingsDialog(QDialog):
         btn_row.addWidget(btn_cancel)
         btn_row.addWidget(btn_ok)
         outer.addLayout(btn_row)
-        self._pages = (general_page, readiness_page, slides_page, agents_page)
+        self._pages = tuple(
+            page
+            for page in (general_page, readiness_page, slides_page, room_buffer_page, agents_page)
+            if page is not None
+        )
         self._buttons = btn_row
         self._fit_to_contents(self._pages, self._buttons)
+
+    def _build_room_buffer_page(self, layout):
+        group = QGroupBox("Room buffer")
+        form = QFormLayout(group)
+
+        self._room_buffer_enabled = QCheckBox(
+            "Keep a rolling recording of the room microphone"
+        )
+        enabled = bool(
+            self.config.get("room_buffer_enabled", DEFAULTS["room_buffer_enabled"])
+        )
+        self._room_buffer_enabled.setChecked(enabled)
+        form.addRow("", self._room_buffer_enabled)
+
+        note = QLabel(
+            "Audio stays on this computer. Only a range you save, or an agent asks for, "
+            "goes to Soniox.\nTell the people in the room that it records."
+        )
+        note.setObjectName("help")
+        note.setWordWrap(True)
+        form.addRow("", note)
+
+        self._room_buffer_mic = QComboBox()
+        form.addRow("Microphone", self._room_buffer_mic)
+
+        keep_row = QHBoxLayout()
+        self._room_buffer_hours = QSpinBox()
+        self._room_buffer_hours.setRange(1, 336)
+        self._room_buffer_hours.setValue(
+            int(self.config.get("room_buffer_hours", DEFAULTS["room_buffer_hours"]))
+        )
+        keep_row.addWidget(self._room_buffer_hours)
+        self._room_buffer_size_hint = QLabel()
+        keep_row.addWidget(self._room_buffer_size_hint)
+        keep_row.addStretch()
+        form.addRow("Keep", keep_row)
+
+        self._room_buffer_bitrate = QComboBox()
+        for bitrate, label in ROOM_BUFFER_QUALITIES:
+            self._room_buffer_bitrate.addItem(label, bitrate)
+        stored_bitrate = self.config.get(
+            "room_buffer_bitrate", DEFAULTS["room_buffer_bitrate"]
+        )
+        idx = self._room_buffer_bitrate.findData(stored_bitrate)
+        self._room_buffer_bitrate.setCurrentIndex(idx if idx >= 0 else 1)
+        form.addRow("Quality", self._room_buffer_bitrate)
+
+        silence_row = QHBoxLayout()
+        self._room_buffer_silence = QSpinBox()
+        self._room_buffer_silence.setRange(1, 30)
+        self._room_buffer_silence.setValue(
+            int(
+                self.config.get(
+                    "room_buffer_silence_minutes", DEFAULTS["room_buffer_silence_minutes"]
+                )
+            )
+        )
+        silence_row.addWidget(self._room_buffer_silence)
+        silence_row.addWidget(QLabel("minutes of silence end a conversation"))
+        silence_row.addStretch()
+        form.addRow("Conversation start (advanced)", silence_row)
+
+        folder = self._room_buffer_folder()
+        folder_row = QHBoxLayout()
+        self._room_buffer_folder_edit = QLineEdit(str(folder))
+        self._room_buffer_folder_edit.setReadOnly(True)
+        self._room_buffer_folder_edit.setCursorPosition(0)
+        folder_row.addWidget(self._room_buffer_folder_edit, 1)
+        open_btn = QPushButton("Open")
+        open_btn.clicked.connect(self._open_room_buffer_folder)
+        folder_row.addWidget(open_btn)
+        form.addRow("Folder", folder_row)
+
+        status_col = QVBoxLayout()
+        status_col.setSpacing(4)
+        status_top = QHBoxLayout()
+        status_top.setSpacing(6)
+        self._room_buffer_dot = Dot("text.tertiary", 8)
+        self._room_buffer_status_line = QLabel("Off")
+        status_top.addWidget(self._room_buffer_dot)
+        status_top.addWidget(self._room_buffer_status_line, 1)
+        status_col.addLayout(status_top)
+        self._room_buffer_status_detail = QLabel("")
+        self._room_buffer_status_detail.setObjectName("help")
+        self._room_buffer_status_detail.setWordWrap(True)
+        status_col.addWidget(self._room_buffer_status_detail)
+
+        delete_row = QHBoxLayout()
+        self._room_buffer_delete_btn = QPushButton("Delete buffer now…")
+        self._room_buffer_delete_btn.setProperty("variant", "dangerOutline")
+        self._room_buffer_delete_btn.clicked.connect(self._delete_room_buffer)
+        delete_row.addWidget(self._room_buffer_delete_btn)
+        delete_row.addStretch()
+        status_col.addLayout(delete_row)
+        form.addRow("Status", status_col)
+
+        layout.addWidget(group)
+
+        card = QFrame()
+        card.setObjectName("warningCard")
+        card_row = QHBoxLayout(card)
+        card_row.setContentsMargins(14, 12, 14, 12)
+        card_row.setSpacing(12)
+        card_text = QVBoxLayout()
+        card_text.setSpacing(2)
+        card_title = QLabel("The buffer records only while Meeting Recorder runs.")
+        card_title.setObjectName("warningTitle")
+        card_title.setWordWrap(True)
+        card_body = QLabel(
+            "Start it when you sign in to Windows, so the buffer runs after every restart."
+        )
+        card_body.setWordWrap(True)
+        card_text.addWidget(card_title)
+        card_text.addWidget(card_body)
+        card_row.addLayout(card_text, 1)
+        self._room_buffer_autostart_btn = QPushButton("Start at sign-in")
+        self._room_buffer_autostart_btn.setProperty("variant", "primary")
+        self._room_buffer_autostart_btn.clicked.connect(self._enable_windows_sign_in)
+        card_row.addWidget(self._room_buffer_autostart_btn)
+        self._room_buffer_autostart_card = card
+        layout.addWidget(card)
+        layout.addStretch()
+
+        self._room_buffer_enabled.toggled.connect(self._sync_room_buffer_fields)
+        self._room_buffer_enabled.toggled.connect(self._sync_room_buffer_autostart_card)
+        self._room_buffer_hours.valueChanged.connect(self._update_room_buffer_size_hint)
+        self._room_buffer_bitrate.currentIndexChanged.connect(self._update_room_buffer_size_hint)
+        self._sync_room_buffer_fields(enabled)
+        self._update_room_buffer_size_hint()
+        self._refresh_room_buffer_status()
+        self._sync_room_buffer_autostart_card()
+
+    def _enable_windows_sign_in(self):
+        if self._windows_login is not None:
+            self._windows_login.setChecked(True)
+
+    def _sync_room_buffer_autostart_card(self):
+        if (
+            self._room_buffer_autostart_card is None
+            or self._room_buffer_enabled is None
+            or self._windows_login is None
+        ):
+            return
+        self._room_buffer_autostart_card.setVisible(
+            self._room_buffer_enabled.isChecked() and not self._windows_login.isChecked()
+        )
+
+    def _room_buffer_folder(self):
+        if self._room_buffer is not None:
+            return self._room_buffer.folder
+        return room_buffer_storage.buffer_dir()
+
+    def _open_room_buffer_folder(self):
+        folder = self._room_buffer_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _sync_room_buffer_fields(self, enabled):
+        for widget in (
+            self._room_buffer_mic,
+            self._room_buffer_hours,
+            self._room_buffer_bitrate,
+            self._room_buffer_silence,
+        ):
+            widget.setEnabled(bool(enabled))
+
+    def _update_room_buffer_size_hint(self):
+        hours = self._room_buffer_hours.value()
+        bitrate = self._room_buffer_bitrate.currentData() or DEFAULTS["room_buffer_bitrate"]
+        self._room_buffer_size_hint.setText(_format_estimated_size(hours, bitrate))
+
+    def _refresh_room_buffer_status(self):
+        if self._room_buffer_status_line is None:
+            return
+        if self._room_buffer is None:
+            self._room_buffer_dot.set_tint("text.tertiary")
+            self._room_buffer_status_line.setText("Off")
+            self._room_buffer_status_detail.setText("")
+            return
+        st = self._room_buffer.status()
+        if st.state == "recording":
+            tint = "accent"
+            if st.started_at is not None:
+                since = st.started_at.astimezone().strftime("%Y-%m-%d %H:%M")
+                line = f"Recording since {since}"
+            else:
+                line = "Recording"
+        elif st.state == "starting":
+            tint = "accent"
+            line = "Starting…"
+        elif st.state == "paused":
+            tint = "text.tertiary"
+            if st.paused_until is not None:
+                until = st.paused_until.astimezone().strftime("%H:%M")
+                line = f"Paused until {until}"
+            else:
+                line = "Paused"
+        elif st.state == "missing":
+            tint = "warning"
+            line = "Microphone missing (retrying every 5 s)"
+        elif st.state == "failed":
+            tint = "error"
+            line = f"Stopped: {st.error}" if st.error else "Stopped"
+        elif st.state == "off":
+            tint = "text.tertiary"
+            line = "Off"
+        elif st.state == "unsupported":
+            tint = "text.tertiary"
+            line = "Unavailable on this platform"
+        else:
+            raise ValueError(f"unknown room buffer state: {st.state}")
+
+        self._room_buffer_dot.set_tint(tint)
+        self._room_buffer_status_line.setText(line)
+
+        if st.kept_seconds > 0 or st.size_bytes > 0:
+            parts = [
+                f"{_format_kept_duration(st.kept_seconds)} kept",
+                _format_size(st.size_bytes),
+            ]
+            if st.gaps:
+                last_gap = st.gaps[-1]
+                when = last_gap.at.astimezone().strftime("%Y-%m-%d %H:%M")
+                noun = "gap" if len(st.gaps) == 1 else "gaps"
+                parts.append(f"{len(st.gaps)} {noun}: {when} ({last_gap.reason})")
+            self._room_buffer_status_detail.setText(" · ".join(parts))
+        else:
+            self._room_buffer_status_detail.setText("No audio kept yet")
+
+    def _delete_room_buffer(self):
+        reply = QMessageBox.question(
+            self,
+            "Delete room buffer",
+            "Delete all recorded room buffer segments?\n"
+            "Clips already saved in your library are kept.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        if self._room_buffer is not None:
+            self._room_buffer.delete_all()
+        else:
+            room_buffer_storage.delete_all(self._room_buffer_folder())
+        self._refresh_room_buffer_status()
 
     def _build_slides_page(self, layout):
         group = QGroupBox("Slide snapshots")
@@ -726,16 +1053,27 @@ class SettingsDialog(QDialog):
                 self._system_combo.addItem(dev.name, dev.name)
 
             self._mic_combo.addItem("Default", None)
-            for dev in backend.list_microphones():
+            mics = backend.list_microphones()
+            for dev in mics:
                 self._mic_combo.addItem(dev.name, dev.name)
 
             self._select_stored(self._system_combo, self.config.get("system_source_name"))
             self._select_stored(self._mic_combo, self.config.get("mic_source_name"))
 
+            if self._room_buffer_mic is not None:
+                self._room_buffer_mic.addItem("Default", None)
+                for dev in mics:
+                    self._room_buffer_mic.addItem(dev.name, dev.name)
+                self._select_stored(
+                    self._room_buffer_mic, self.config.get("room_buffer_mic")
+                )
+
             backend.close()
         except Exception as e:
             self._system_combo.addItem(f"Error: {e}", None)
             self._mic_combo.addItem(f"Error: {e}", None)
+            if self._room_buffer_mic is not None:
+                self._room_buffer_mic.addItem(f"Error: {e}", None)
 
     @staticmethod
     def _select_stored(combo, stored):
@@ -789,6 +1127,23 @@ class SettingsDialog(QDialog):
         if self.config["api_enabled"] and not self._local_api_token.text():
             self._local_api_token.setText(new_token())
         self.config["api_token"] = self._local_api_token.text() or None
+
+        if self._room_buffer_enabled is not None:
+            self.config["room_buffer_enabled"] = self._room_buffer_enabled.isChecked()
+            self.config["room_buffer_mic"] = self._room_buffer_mic.currentData()
+            self.config["room_buffer_hours"] = self._room_buffer_hours.value()
+            self.config["room_buffer_bitrate"] = self._room_buffer_bitrate.currentData()
+            self.config["room_buffer_silence_minutes"] = self._room_buffer_silence.value()
+
+        if sys.platform == "win32" and self._windows_login is not None:
+            win_login = self._windows_login.isChecked()
+            if win_login != self._windows_login_original:
+                try:
+                    windows_login.set_enabled(win_login)
+                except OSError as error:
+                    QMessageBox.warning(self, "Start at sign-in", str(error))
+                    return
+                self._windows_login_original = win_login
 
         entered_key = self._api_key_edit.text().strip()
         if entered_key:
@@ -1027,6 +1382,12 @@ class SettingsDialog(QDialog):
             if self._lifecycle:
                 self._lifecycle.notifications.refresh()
         return super().event(event)
+
+    def select_tab(self, title):
+        for i in range(self._tabs.count()):
+            if self._tabs.tabText(i) == title:
+                self._tabs.setCurrentIndex(i)
+                return
 
     def get_config(self):
         return self.config
