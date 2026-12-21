@@ -64,6 +64,9 @@ def test_close_and_tray_quit_prompts_with_room_buffer(monkeypatch, tmp_path):
     from audiorecorder.ui import main_window as mw
 
     monkeypatch.setattr(mw.sys, "platform", "win32")
+    # mw.sys is the shared sys module, so the window would also build the Windows slide
+    # source, which needs ctypes.WinDLL, on the Linux and macOS builders.
+    monkeypatch.setattr(mw, "create_slide_source", lambda: (None, "Windows only"))
     window = mw.MainWindow(
         {
             "output_dir": str(tmp_path),
@@ -130,6 +133,9 @@ def test_end_session_and_api_quit_skip_prompt_with_room_buffer(monkeypatch, tmp_
     from audiorecorder.ui import main_window as mw
 
     monkeypatch.setattr(mw.sys, "platform", "win32")
+    # mw.sys is the shared sys module, so the window would also build the Windows slide
+    # source, which needs ctypes.WinDLL, on the Linux and macOS builders.
+    monkeypatch.setattr(mw, "create_slide_source", lambda: (None, "Windows only"))
     asked = []
     monkeypatch.setattr(
         mw.QMessageBox,

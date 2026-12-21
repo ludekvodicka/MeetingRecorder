@@ -209,6 +209,9 @@ def test_item_stays_blue_during_call_recording_and_sits_before_browser_agent(
     from audiorecorder.ui import main_window as mw
 
     monkeypatch.setattr(mw.sys, "platform", "win32")
+    # mw.sys is the shared sys module, so the window would also build the Windows slide
+    # source, which needs ctypes.WinDLL, on the Linux and macOS builders.
+    monkeypatch.setattr(mw, "create_slide_source", lambda: (None, "Windows only"))
     window = mw.MainWindow(
         {
             "output_dir": str(tmp_path),
